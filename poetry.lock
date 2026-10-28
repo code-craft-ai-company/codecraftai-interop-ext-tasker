@@ -639,41 +639,45 @@ codecraftai-this-app = ">=1.0.0,<2.0.0"
 
 [[package]]
 name = "codecraftai-testbase"
-version = "1.3.1"
+version = "1.3.2"
 description = "Code Craft AI - TestBase"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "codecraftai_testbase-1.3.1-py3-none-any.whl", hash = "sha256:fa48312b8a352cac9c8b787838752d8a2094c81bf382a6b8cc2ff572f5666ba6"},
-    {file = "codecraftai_testbase-1.3.1.tar.gz", hash = "sha256:91a686ab28eeefcbf452ff12ea9bebb63cb9f4a8b2fced5dcfe1fe51e4082127"},
+    {file = "codecraftai_testbase-1.3.2-py3-none-any.whl", hash = "sha256:514ebdbf6575f18e7f849c17f57dde7fd957ccb210a823ae1aa605d1b9cefe7e"},
+    {file = "codecraftai_testbase-1.3.2.tar.gz", hash = "sha256:90d736aec4b54630aa791a744fb18e52d7feb0b82ab486caef954d8d04291cad"},
 ]
 
 [package.dependencies]
 codecraftai-arcli = ">=1.0.0,<2.0.0"
+codecraftai-extension = ">=1.0.0,<2.0.0"
 codecraftai-foundations = ">=1.0.0,<2.0.0"
 codecraftai-runtime = ">=1.0.0,<2.0.0"
 codecraftai-this-app = ">=1.0.0,<2.0.0"
 codecraftai-xmodules = ">=1.0.0,<2.0.0"
+debugpy = ">=1.8.14,<2.0.0"
 pyyaml = ">=6.0.2,<7.0.0"
 
 [[package]]
 name = "codecraftai-testplus"
-version = "1.2.1"
+version = "1.2.2"
 description = "Code Craft AI - TestPlus Package"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "codecraftai_testplus-1.2.1-py3-none-any.whl", hash = "sha256:54a9fb0da8472db083c7a7109e587c1e56d857ad69766800ecd3c34d84349e16"},
-    {file = "codecraftai_testplus-1.2.1.tar.gz", hash = "sha256:1ed69b7d1670b08fc84158197589c4806d1cf17504c9723b98edf39616488abb"},
+    {file = "codecraftai_testplus-1.2.2-py3-none-any.whl", hash = "sha256:e3c9ad12cbdbce159390e35bfa0aa2e346e509c6986dee2ab06dd4f279ab7b36"},
+    {file = "codecraftai_testplus-1.2.2.tar.gz", hash = "sha256:f3d1d3d1e5bed30cc8f982fdbba8b6e20e28fbd6aea33823fa591cc41f7331af"},
 ]
 
 [package.dependencies]
 click = ">=8.1.3,<9.0.0"
 codecraftai-arcli = ">=1.0.0,<2.0.0"
+codecraftai-configuration = ">=1.0.0,<2.0.0"
 codecraftai-credentials = ">=1.0.0,<2.0.0"
 codecraftai-dataprofiles = ">=1.0.0,<2.0.0"
+codecraftai-extension = ">=1.0.0,<2.0.0"
 codecraftai-foundations = ">=1.0.0,<2.0.0"
 codecraftai-integration-runtime = ">=1.0.0,<2.0.0"
 codecraftai-interop = ">=1.0.0,<2.0.0"
@@ -1131,4 +1135,4 @@ zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<4.0"
-content-hash = "f9a13da06d264fd9112c8d217595c424f7e5a3a29e76b44fe3b5a3453a379a86"
+content-hash = "6d8954f3b03222af04e1704ac84216adb44cdf8a3e03db9b5c470e3ffd704ef2"

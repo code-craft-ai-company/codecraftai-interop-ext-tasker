@@ -25,7 +25,7 @@ from ccai.interop.protocols.ssh.sshagent import SshAgent
 
 if TYPE_CHECKING:
     from ccai.landscaping.landscape import Landscape
-    from ccai.landscaping.coordinators.coordinatorbase import CoordinatorBase
+    from ccai.landscaping.coordinatorbase import CoordinatorBase
 
 class LinuxTaskerClient(ClientBase):
     """
