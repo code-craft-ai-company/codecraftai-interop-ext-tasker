@@ -1,7 +1,9 @@
+import tempfile
+
 import ccai.testbase as testbase
 
 from ccai.errors.exceptions import AbstractMethodError, SemanticError
-from ccai.interop.protocols.tasker.taskercontroller import ClientTaskerController, TaskerController
+from ccai.interop.protocols.tasker.taskercontroller import ClientTaskerController, ProcessTaskerController, TaskerController
 from ccai.interop.protocols.tasker.taskernode import TaskerClientNode
 from ccai.interop.protocols.tasker.tasking import TaskingIdentity, Tasking
 from ccai.interop.protocols.tasker.taskingevent import TaskingEvent
@@ -189,4 +191,53 @@ def test_client_start_tasker_network_opens_a_session_per_client() -> None:
     testbase.assert_equal([entry["worker"] for entry in opened], ["10.0.0.1", "10.0.0.2"])
     testbase.assert_equal([entry["wref"] for entry in opened], ["0", "1"])
     testbase.assert_equal([entry["output_directory"] for entry in opened], ["/tmp/out", "/tmp/out"])
+    return
+
+
+def test_process_controller_spawns_servers_on_loopback() -> None:
+    """
+        MYT-001: :class:`ProcessTaskerController` only talks to its own child processes, which run
+        unauthenticated servers, so it must ask for a loopback endpoint rather than ``0.0.0.0``.
+    """
+    from ccai.interop.protocols.tasker import taskercontroller as taskercontroller_module
+
+    endpoints = []
+
+    def capture_endpoint(svc_endpoint, logging_directory=None, **kwargs):
+        endpoints.append(svc_endpoint)
+        raise RuntimeError("endpoint captured")
+
+    controller = ProcessTaskerController(logging_directory=tempfile.mkdtemp(prefix="tasker-test-"))
+
+    with create_module_patch(taskercontroller_module, "spawn_tasking_server_process") as mock_spawn:
+        mock_spawn.configure(side_effect=capture_endpoint)
+        try:
+            controller.start_tasker_network(node_count=1)
+        except RuntimeError:
+            pass
+
+    testbase.assert_equal(endpoints, [("127.0.0.1", 0)])
+    return
+
+
+def test_process_controller_network_runs_on_loopback_and_stops_its_servers() -> None:
+    """
+        MYT-001: the local tasker network still works when bound to loopback, and
+        ``stop_tasker_network`` shuts the server processes down so no listener outlives it.
+    """
+    controller = ProcessTaskerController(logging_directory=tempfile.mkdtemp(prefix="tasker-test-"))
+
+    svr_managers = []
+    try:
+        controller.start_tasker_network(node_count=1)
+        svr_managers = list(controller._svr_manager)
+        endpoints = [proxy.get_service_endpoint()[0] for proxy in controller._svr_proxies]
+        node_addrs = [node.ipaddr for node in controller.tasker_nodes]
+    finally:
+        controller.stop_tasker_network()
+
+    testbase.assert_equal(endpoints, ["127.0.0.1"])
+    testbase.assert_equal(node_addrs, ["127.0.0.1"])
+    testbase.assert_equal([mgr._process.is_alive() for mgr in svr_managers], [False])
+    testbase.assert_equal(controller._svr_manager, [])
     return
