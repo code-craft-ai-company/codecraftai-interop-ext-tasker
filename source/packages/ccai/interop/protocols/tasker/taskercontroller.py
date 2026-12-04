@@ -553,8 +553,10 @@ class ProcessTaskerController(TaskerController):
         self._network_started = True
 
         for nindex in range(node_count):
+            # The controller only talks to its own child processes, which run unauthenticated
+            # servers, so they are bound to the loopback interface.
             svr_mgr, tasking_svr_proxy = spawn_tasking_server_process(
-                ("0.0.0.0", 0), logging_directory=self._logging_directory
+                ("127.0.0.1", 0), logging_directory=self._logging_directory
             )
 
             tasking_svr_proxy.start()
@@ -587,6 +589,13 @@ class ProcessTaskerController(TaskerController):
         """
         for node in self._tasker_nodes:
             node.session_close()
+
+        # Shut down the server processes so their listeners do not outlive the network
+        for svr_mgr in self._svr_manager:
+            svr_mgr.shutdown()
+
+        self._svr_manager.clear()
+        self._svr_proxies.clear()
 
         return
             
