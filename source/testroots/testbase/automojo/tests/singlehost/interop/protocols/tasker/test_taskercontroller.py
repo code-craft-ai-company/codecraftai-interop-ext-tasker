@@ -2,9 +2,9 @@ import tempfile
 
 import ccai.testbase as testbase
 
-from ccai.errors.exceptions import AbstractMethodError, SemanticError
+from ccai.errors.exceptions import AbstractMethodError, ConfigurationError, SemanticError
 from ccai.interop.protocols.tasker.taskercontroller import ClientTaskerController, ProcessTaskerController, TaskerController
-from ccai.interop.protocols.tasker.taskernode import TaskerClientNode
+from ccai.interop.protocols.tasker.taskernode import TaskerClientNode, TaskerNode
 from ccai.interop.protocols.tasker.tasking import TaskingIdentity, Tasking
 from ccai.interop.protocols.tasker.taskingevent import TaskingEvent
 from ccai.interop.protocols.tasker.taskeraspects import TaskerAspects
@@ -182,9 +182,16 @@ def test_client_start_tasker_network_opens_a_session_per_client() -> None:
 
     opened = []
 
-    with create_class_patch(TaskerClientNode, "session_open") as mock_open:
+    with (
+        create_class_patch(TaskerClientNode, "session_open") as mock_open,
+        create_class_patch(TaskerClientNode, "session_close_all") as mock_close_all,
+    ):
         mock_open.configure(side_effect=lambda **kwargs: opened.append(kwargs))
+        mock_close_all.configure(return_value=None)
         controller.start_tasker_network(clients, output_directory="/tmp/out")
+
+    # MYT-355: the controller takes each node over by closing the sessions left behind on it first.
+    testbase.assert_equal(mock_close_all.call_count, 2)
 
     testbase.assert_equal(controller._network_started, True)
     testbase.assert_equal([node.ipaddr for node in controller.tasker_nodes], ["10.0.0.1", "10.0.0.2"])
@@ -240,4 +247,175 @@ def test_process_controller_network_runs_on_loopback_and_stops_its_servers() -> 
     testbase.assert_equal(node_addrs, ["127.0.0.1"])
     testbase.assert_equal([mgr._process.is_alive() for mgr in svr_managers], [False])
     testbase.assert_equal(controller._svr_manager, [])
+    return
+
+
+class FakeTlsCredential:
+    """
+        A landscape credential entry carrying the controller's mutual-TLS material.
+    """
+
+    identifier = "tasker-tls"
+    certfile = "/certs/controller.crt"
+    keyfile = "/certs/controller.key"
+    ca_certs = "/certs/ca.crt"
+
+
+def test_client_controller_uses_the_tls_credential_for_its_nodes() -> None:
+    """
+        MYT-041: the controller's TLS material comes from a landscape credential entry and is used by every
+        node it starts.
+    """
+    controller = ClientTaskerController(tls_credential=FakeTlsCredential())
+    clients = [FakeNetworkClient("10.0.0.1")]
+
+    with (
+        create_class_patch(TaskerClientNode, "session_open") as mock_open,
+        create_class_patch(TaskerClientNode, "session_close_all") as mock_close_all,
+    ):
+        mock_open.configure(return_value="SID")
+        mock_close_all.configure(return_value=None)
+        controller.start_tasker_network(clients)
+
+    material = controller.tasker_nodes[0].tls_material
+    testbase.assert_equal(material.certfile, "/certs/controller.crt")
+    testbase.assert_equal(material.keyfile, "/certs/controller.key")
+    testbase.assert_equal(material.ca_certs, "/certs/ca.crt")
+    return
+
+
+def test_client_controller_rejects_an_incomplete_tls_credential() -> None:
+    """
+        MYT-041: a credential entry without the CA bundle is a configuration error.
+    """
+    class NoCaCredential:
+        identifier = "tasker-tls"
+        certfile = "/certs/controller.crt"
+        keyfile = "/certs/controller.key"
+
+    err = None
+    try:
+        ClientTaskerController(tls_credential=NoCaCredential())
+    except ConfigurationError as cerr:
+        err = cerr
+
+    testbase.assert_true(err is not None, "ConfigurationError raised for the incomplete credential")
+    testbase.assert_true("ca_certs" in str(err), "the error names the missing value")
+    return
+
+
+class RecordingRoot:
+    def __init__(self):
+        self.calls = []
+
+    def reinitialize_logging(self, **kwargs):
+        self.calls.append(kwargs)
+        return
+
+
+class RecordingClient:
+    def __init__(self, root):
+        self.root = root
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+        return
+
+
+def test_reinitialize_logging_on_nodes_forwards_the_service_logging_settings() -> None:
+    """
+        MYT-350: reinitialize_logging_on_nodes no longer passes keywords TaskerNode does not accept; the
+        unsupported tasking log settings are rejected.
+    """
+    controller = TaskerController()
+    node = TaskerNode("127.0.0.1", 1)
+    root = RecordingRoot()
+    node._create_connection = lambda: RecordingClient(root)
+    controller._tasker_nodes.append(node)
+
+    controller.reinitialize_logging_on_nodes(logging_directory="/tmp/x", logging_level=10)
+
+    testbase.assert_equal(root.calls, [{"logging_directory": "/tmp/x", "logging_level": 10}])
+
+    err = None
+    try:
+        controller.reinitialize_logging_on_nodes(taskings_log_directory="/tmp/t")
+    except SemanticError as serr:
+        err = serr
+    testbase.assert_true(err is not None, "SemanticError raised for the unsupported tasking log settings")
+    return
+
+
+class FinishedWithoutEventPromise:
+    """
+        A promise whose tasking finished (errored) without posting the awaited event.
+    """
+
+    tasking_id = "t1"
+
+    def __init__(self, events=None):
+        self._events = events or []
+
+    def get_events(self):
+        return self._events
+
+    def is_task_complete(self):
+        return True
+
+    def get_result(self):
+        return TaskingResult("t1", "name", "parent", "worker")
+
+
+def test_wait_for_all_to_event_fails_fast_on_a_finished_tasking() -> None:
+    """
+        MYT-351: wait_for_all_to_event stops waiting for a tasking that finished without the event and raises a
+        RuntimeError with its result, instead of polling to the (default 7 day) timeout.
+    """
+    controller = TaskerController()
+    aspects = TaskerAspects(completion_timeout=2, completion_interval=0.1)
+
+    started = time.time()
+    err = None
+    try:
+        controller.wait_for_all_to_event("ready", [FinishedWithoutEventPromise()], aspects=aspects)
+    except RuntimeError as rerr:
+        err = rerr
+    elapsed = time.time() - started
+
+    testbase.assert_true(isinstance(err, RuntimeError) and not isinstance(err, TimeoutError),
+                         "a RuntimeError is raised for the finished tasking")
+    testbase.assert_lessthan(elapsed, 1.0, "the error is raised without waiting for the timeout")
+    return
+
+
+def test_wait_for_any_to_event_fails_on_a_tasking_finished_with_other_events() -> None:
+    """
+        MYT-351: wait_for_any_to_event also stops for a finished tasking that posted other events, not only
+        for one that posted none.
+    """
+    controller = TaskerController()
+    aspects = TaskerAspects(completion_timeout=2, completion_interval=0.1)
+
+    promise = FinishedWithoutEventPromise(events=[TaskingEvent("t1", "other")])
+
+    err = None
+    try:
+        controller.wait_for_any_to_event("ready", [promise], aspects=aspects)
+    except RuntimeError as rerr:
+        err = rerr
+
+    testbase.assert_true(isinstance(err, RuntimeError) and not isinstance(err, TimeoutError),
+                         "a RuntimeError is raised for the finished tasking")
+    return
+
+
+def test_tasker_clients_on_a_process_controller() -> None:
+    """
+        MYT-734: tasker_clients skips the local nodes of a ProcessTaskerController, which have no client.
+    """
+    controller = ProcessTaskerController()
+    controller._tasker_nodes.append(TaskerNode("127.0.0.1", 1))
+
+    testbase.assert_equal(controller.tasker_clients, [])
     return

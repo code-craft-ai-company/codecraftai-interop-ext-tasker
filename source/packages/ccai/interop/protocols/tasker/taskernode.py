@@ -11,12 +11,13 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
+import json
 import logging
 from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
 import rpyc
-import pickle
+import ssl
 import weakref
 
 
@@ -31,6 +32,17 @@ from ccai.interop.protocols.tasker.taskeraspects import (
     DEFAULT_TASKER_ASPECTS,
 )
 from ccai.interop.protocols.tasker.taskingevent import TaskingEvent
+from ccai.interop.protocols.tasker.taskerexceptions import TaskerProtocolVersionError
+from ccai.interop.protocols.tasker.taskerprotocol import (
+    TASKER_PROTOCOL_VERSION,
+    TaskerTlsMaterial,
+    decode_json_value,
+    decode_tasking_events,
+    decode_tasking_progress,
+    decode_tasking_result,
+    encode_json_value,
+    verify_tasker_protocol_version,
+)
 
 TASKER_PROTOCOL_CONFIG = {
     "allow_public_attrs": True,
@@ -54,22 +66,45 @@ class TaskerNode:
         summary_progress: Optional[SummaryProgressDelivery] = None,
         protocol_config: Optional[Dict[str, Any]] = TASKER_PROTOCOL_CONFIG,
         aspect: TaskerAspects = DEFAULT_TASKER_ASPECTS,
+        *,
+        keyfile: Optional[str] = None,
+        certfile: Optional[str] = None,
+        ca_certs: Optional[str] = None,
     ):
         """
             Initializes a :class:`TaskerNode` that communicates with a tasker service.
-            
+
+            A tasker daemon only accepts mutual-TLS connections.  To reach one, pass the controller's client
+            certificate, its private key and the CA bundle that signed the node certificates (for example from
+            a landscape credential entry, see :meth:`TaskerTlsMaterial.from_credential`).  Without them the
+            node connects without TLS, which only works for loopback servers such as the ones started by
+            :class:`ProcessTaskerController`.
+
             :param ipaddr: IP address of the tasker service.
             :param port: Port number of the service.
             :param summary_progress: Optional summary progress delivery settings.
-            :param protocol_config: Optional RPyC protocol configuration.
+            :param protocol_config: Optional RPyC protocol configuration.  The node works on its own copy.
             :param aspect: Default tasker aspects for operations.
+            :param keyfile: Path of the controller's PEM private key for mutual TLS.
+            :param certfile: Path of the controller's PEM client certificate for mutual TLS.
+            :param ca_certs: Path of the PEM CA bundle used to verify the tasker node's certificate.
+
+            :raises ConfigurationError: When only some of the TLS values are given.
         """
         self._ipaddr = ipaddr
         self._port = port
         self._summary_progress = summary_progress
         self._aspects = aspect
         self._session_id = None
+
+        # Each node works on its own copy so the per-node request timeout does not change the shared
+        # module level configuration (MYT-354).
+        if protocol_config is not None:
+            protocol_config = dict(protocol_config)
         self._protocol_config = protocol_config
+
+        self._tls_material = TaskerTlsMaterial.create(certfile=certfile, keyfile=keyfile, ca_certs=ca_certs,
+                                                      source=f"the TaskerNode for {ipaddr}:{port}")
         return
 
     @property
@@ -92,6 +127,13 @@ class TaskerNode:
             Current session identifier.
         """
         return self._session_id
+
+    @property
+    def tls_material(self) -> Optional[TaskerTlsMaterial]:
+        """
+            The TLS material used to connect to the tasker service, ``None`` when TLS is not used.
+        """
+        return self._tls_material
 
     def archive_folder(
         self,
@@ -141,23 +183,25 @@ class TaskerNode:
             :param method_name: The name of the method to call on the tasking.
             :param args: A list of positiional arguements to pass to the remote method.
             :param kwargs: A dictionary of keyword arguements to pass to the remote method.
-            
+
+            The arguments and the return value travel as JSON, so they must only contain JSON types.
+
             :returns: Returns the response from the remote method.
         """
+        args_json = encode_json_value(list(args), context=f"positional arguments of tasking method '{method_name}'")
+        kwargs_json = encode_json_value(kwargs, context=f"keyword arguments of tasking method '{method_name}'")
+
         client = self._create_connection()
 
         try:
-            pkl_args = pickle.dumps(args)
-            pkl_kwargs = pickle.dumps(kwargs)
-
-            pkl_rtnval = client.root.call_tasking_method(
+            rtnval_json = client.root.call_tasking_method(
                 session_id=self._session_id,
                 tasking_id=tasking_id,
                 method_name=method_name,
-                pkl_args=pkl_args,
-                pkl_kwargs=pkl_kwargs,
+                args_json=args_json,
+                kwargs_json=kwargs_json,
             )
-            rtnval = pickle.loads(pkl_rtnval)
+            rtnval = decode_json_value(str(rtnval_json))
 
         finally:
             client.close()
@@ -230,36 +274,34 @@ class TaskerNode:
 
         tevents = []
         try:
-            tevents_str = client.root.get_tasking_events(
+            tevents_json = client.root.get_tasking_events(
                 session_id=self._session_id, tasking_id=tasking_id
             )
-            tevents = pickle.loads(tevents_str)
-
-            if tevents is not None and len(tevents) > 0:
-                tevents = [TaskingEvent.from_dict(tedata) for tedata in tevents]
+            tevents = decode_tasking_events(str(tevents_json))
         finally:
             client.close()
 
         return tevents
 
-    def get_tasking_progress(self, *, tasking_id: str) -> ProgressInfo:
+    def get_tasking_progress(self, *, tasking_id: str) -> Union[ProgressInfo, TaskingResult, None]:
         """
             Obtain progress information for a running tasking.
             
             :param tasking_id: Identifier of the tasking to query.
             
-            :returns: A :class:`ProgressInfo` instance or ``None`` if not available.
+            :returns: A :class:`ProgressInfo` instance, the :class:`TaskingResult` of a finished tasking or
+                      ``None`` if not available.
         """
 
         client = self._create_connection()
 
         tprog = None
         try:
-            tprog_str = client.root.get_tasking_progress(
+            tprog_json = client.root.get_tasking_progress(
                 session_id=self._session_id, tasking_id=tasking_id
             )
-            if tprog_str is not None:
-                tprog = pickle.loads(tprog_str)
+            if tprog_json is not None:
+                tprog = decode_tasking_progress(str(tprog_json))
         finally:
             client.close()
 
@@ -292,17 +334,18 @@ class TaskerNode:
             
             :param tasking_id: Identifier of the tasking whose result is requested.
             
-            :returns: The deserialized :class:`TaskingResult` instance.
+            :returns: The deserialized :class:`TaskingResult` instance.  A derived result type created by the
+                      tasking is returned as a plain :class:`TaskingResult`.
         """
 
         client = self._create_connection()
 
         tresult = None
         try:
-            tresult_str = client.root.get_tasking_result(
+            tresult_json = client.root.get_tasking_result(
                 session_id=self._session_id, tasking_id=tasking_id
             )
-            tresult = pickle.loads(tresult_str)
+            tresult = decode_tasking_result(str(tresult_json))
         finally:
             client.close()
 
@@ -365,41 +408,68 @@ class TaskerNode:
         if aspects is None:
             aspects = self._aspects
 
-        aspects = pickle.dumps(aspects.as_dict())
+        aspects_json = json.dumps(aspects.as_dict())
 
         if summary_progress is None:
             summary_progress = self._summary_progress
 
-        taskref_info = client.root.execute_tasking(
-            session_id=self._session_id,
-            worker=self._ipaddr,
-            module_name=module_name,
-            tasking_name=tasking_name,
-            aspects=aspects,
-            **kwargs
-        )
+        try:
+            taskref_info = client.root.execute_tasking(
+                session_id=self._session_id,
+                worker=self._ipaddr,
+                module_name=module_name,
+                tasking_name=tasking_name,
+                aspects=aspects_json,
+                **kwargs
+            )
 
-        progress_monitor = None
-        if summary_progress is not None:
-            progress_monitor = TaskingProgressMonitor(summary_progress, [])
+            progress_monitor = None
+            if summary_progress is not None:
+                progress_monitor = TaskingProgressMonitor(summary_progress, [])
 
-        promise = TaskingResultPromise(
-            client,
-            responder,
-            taskref_info["module_name"],
-            taskref_info["tasking_id"],
-            taskref_info["task_name"],
-            taskref_info["log_dir"],
-            self._session_id,
-            self,
-            progress_monitor=progress_monitor,
-        )
+            promise = TaskingResultPromise(
+                client,
+                responder,
+                taskref_info["module_name"],
+                taskref_info["tasking_id"],
+                taskref_info["task_name"],
+                taskref_info["log_dir"],
+                self._session_id,
+                self,
+                progress_monitor=progress_monitor,
+            )
+        except BaseException:
+            # No promise owns the connection, release it before the error propagates (MYT-735).
+            try:
+                responder.stop()
+            finally:
+                client.close()
+            raise
 
         if progress_monitor is not None:
             progress_monitor.add_promise(promise)
             progress_monitor.start()
 
         return promise
+
+    def session_close_all(self) -> Optional[str]:
+        """
+            Close every session that is open on the node, including sessions left behind by a controller that
+            ended without closing its session.  Used before opening a session on a node this controller
+            takes over.
+
+            :returns: The identifier of the last session closed, or ``None`` when no session was open.
+        """
+
+        client = self._create_connection()
+
+        try:
+            last_session_id = client.root.session_close_all()
+            self._session_id = None
+        finally:
+            client.close()
+
+        return last_session_id
 
     def session_close(self):
         """
@@ -432,13 +502,19 @@ class TaskerNode:
             :param wref: Worker reference value.
             :param output_directory: Directory for task outputs.
             :param log_level: Logging level for the remote tasker.
-            :param aspects: Tasker aspects controlling session defaults.
-            
+            :param aspects: Tasker aspects controlling session defaults, including the idle time after
+                            which the node may expire the session.
+
             :returns: The session identifier string.
+
+            :raises TaskerProtocolVersionError: When the node runs a release with a different tasker protocol
+                                                version.
         """
 
         if aspects is None:
             aspects = self._aspects
+
+        aspects_json = json.dumps(aspects.as_dict())
 
         client = self._create_connection()
 
@@ -446,12 +522,15 @@ class TaskerNode:
             wref = self.ipaddr
 
         try:
+            self._verify_protocol_version(client)
+
             session_id = client.root.session_open(
                 worker=worker,
                 wref=wref,
                 output_directory=output_directory,
                 log_level=log_level,
-                aspects=aspects,
+                aspects=aspects_json,
+                protocol_version=TASKER_PROTOCOL_VERSION,
             )
             self._session_id = session_id
         finally:
@@ -503,19 +582,56 @@ class TaskerNode:
 
     def _create_connection(self):
         """
-            Create and return an RPyC connection using the configured aspects.
+            Create and return an RPyC connection using the configured aspects.  When the node was given TLS
+            material the connection uses mutual TLS and verifies the node certificate against the CA bundle.
         """
 
-        if self._aspects is not None:
-            self._protocol_config["sync_request_timeout"] = (
-                self._aspects.sync_request_timeout
+        protocol_config = self._protocol_config
+        if self._aspects is not None and self._aspects.sync_request_timeout is not None:
+            if protocol_config is None:
+                protocol_config = {}
+                self._protocol_config = protocol_config
+            protocol_config["sync_request_timeout"] = self._aspects.sync_request_timeout
+
+        if protocol_config is None:
+            protocol_config = {}
+
+        if self._tls_material is not None:
+            client = rpyc.ssl_connect(
+                self._ipaddr, self._port, keyfile=self._tls_material.keyfile, certfile=self._tls_material.certfile,
+                ca_certs=self._tls_material.ca_certs, cert_reqs=ssl.CERT_REQUIRED, keepalive=True,
+                config=protocol_config
+            )
+        else:
+            client = rpyc.connect(
+                self._ipaddr, self._port, keepalive=True, config=protocol_config
             )
 
-        client = rpyc.connect(
-            self._ipaddr, self._port, keepalive=True, config=self._protocol_config
-        )
-
         return client
+
+    def _verify_protocol_version(self, client: Any):
+        """
+            Checks that the tasker service speaks the protocol version of this package.
+
+            :param client: The connection to the tasker service.
+
+            :raises TaskerProtocolVersionError: When the versions differ or the service is too old to report
+                                                its version.
+        """
+
+        endpoint = f"{self._ipaddr}:{self._port}"
+
+        try:
+            remote_version = client.root.get_protocol_version()
+        except AttributeError as aerr:
+            errmsg = (f"The tasker node at {endpoint} does not report a tasker protocol version; it runs a release "
+                      f"older than protocol version {TASKER_PROTOCOL_VERSION}. Upgrade the tasker service on the "
+                      f"node to the controller's codecraftai-interop-ext-tasker release.")
+            raise TaskerProtocolVersionError(errmsg) from aerr
+
+        verify_tasker_protocol_version(remote_version, remote_role="tasker node", endpoint=endpoint)
+
+        return
 
 
 class TaskerClientNode(TaskerNode):
@@ -523,12 +639,20 @@ class TaskerClientNode(TaskerNode):
         Represents a tasker node created from an existing network client.
     """
 
-    def __init__(self, client: Any, ipaddr: str, port: int):
+    def __init__(self, client: Any, ipaddr: str, port: int, *, keyfile: Optional[str] = None,
+                 certfile: Optional[str] = None, ca_certs: Optional[str] = None):
         """
             Create a tasker node backed by an existing client connection.
+
+            :param client: The landscape client that hosts the tasker service.
+            :param ipaddr: IP address of the tasker service.
+            :param port: Port number of the service.
+            :param keyfile: Path of the controller's PEM private key for mutual TLS.
+            :param certfile: Path of the controller's PEM client certificate for mutual TLS.
+            :param ca_certs: Path of the PEM CA bundle used to verify the tasker node's certificate.
         """
         self._client_ref = weakref.ref(client)
-        super().__init__(ipaddr, port)
+        super().__init__(ipaddr, port, keyfile=keyfile, certfile=certfile, ca_certs=ca_certs)
         return
 
     @property

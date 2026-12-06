@@ -53,6 +53,15 @@ from ccai.interop.protocols.tasker.taskeraspects import (
 from ccai.interop.protocols.tasker.taskingevent import TaskingEvent
 
 
+# The HTTP header a tasking uses to send its session's event token with the events it posts.
+EVENT_TOKEN_HEADER = "X-Tasker-Event-Token"
+
+# The exception type and argument recorded as the error of a tasking that was cancelled (shut down) before it
+# finished.  A cancelled tasking is reported as ERRORED.
+TASKING_CANCELLED_EXTYPE = "TaskingCancelled"
+TASKING_CANCELLED_REASON = "cancelled"
+
+
 def instantiate_tasking(
     worker: str,
     wref: str,
@@ -68,6 +77,7 @@ def instantiate_tasking(
     notify_url: Optional[str],
     notify_headers: Optional[Dict[str, str]],
     aspects: Optional[TaskerAspects] = DEFAULT_TASKER_ASPECTS,
+    events_token: Optional[str] = None,
 ) -> "Tasking":
     """
         Factory function used by :class:`TaskerService` to instantiate a tasking class in a
@@ -87,6 +97,7 @@ def instantiate_tasking(
         :param notify_url: Optional notification URL.
         :param notify_headers: Optional HTTP headers for notification.
         :param aspects: Default tasker aspects.
+        :param events_token: The token the tasking sends with the events it posts to ``events_endpoint``.
         
         :returns: Instantiated :class:`Tasking` or ``None`` if not found.
     """
@@ -125,6 +136,9 @@ def instantiate_tasking(
             notify_headers=notify_headers,
             aspects=aspects,
         )
+
+        # Set after construction so derived taskings with their own constructor signature keep working.
+        tasking._events_token = events_token
 
     return tasking
 
@@ -227,6 +241,9 @@ class Tasking:
         self._events_endpoint = events_endpoint
         if self._events_endpoint is not None:
             self._events_host, self._events_port = events_endpoint
+
+        # Set by 'instantiate_tasking' to the token of the session that owns the events endpoint.
+        self._events_token = None
 
         self._notify_url = notify_url
         self._notify_headers = notify_headers
@@ -534,6 +551,21 @@ class Tasking:
         self._progress_queue.put_nowait(self._current_progress)
         return
 
+    def mark_cancelled(self):
+        """
+            Records that the tasking was cancelled (shut down) before it finished.  The cancellation is recorded
+            as an error with the reason ``cancelled``, so the tasking is reported as ERRORED and not as PASSED.
+        """
+
+        tbdetail = TracebackDetail(extype=TASKING_CANCELLED_EXTYPE, exargs=[TASKING_CANCELLED_REASON], traces=[])
+
+        self._logger.error(f"The tasking was {TASKING_CANCELLED_REASON} before it finished.")
+
+        self._result.add_error(tbdetail)
+
+        self.mark_progress_errored()
+        return
+
     def mark_failed(self, err: BaseException):
         """
             Record a failure for this tasking and log the error.
@@ -564,6 +596,7 @@ class Tasking:
         """
             The `mark_progress_errored` method is called to generate a :class:`ProgressInfo` errored.
         """
+        self._ensure_current_progress()
         self._task_status = ProgressCode.Errored
         self._current_progress.when = datetime.now()
         self._current_progress.status = ProgressCode.Errored
@@ -573,6 +606,7 @@ class Tasking:
         """
             The `mark_progress_failed` method is called to generate a :class:`ProgressInfo` failed.
         """
+        self._ensure_current_progress()
         self._task_status = ProgressCode.Failed
         self._current_progress.when = datetime.now()
         self._current_progress.status = ProgressCode.Failed
@@ -601,7 +635,16 @@ class Tasking:
             The `mark_progress_start` method that is called to generate a :class:`ProgressInfo` running.
         """
         self._task_status = ProgressCode.Running
-        self._current_progress = ProgressInfo(
+        self._current_progress = self._create_progress_info()
+        return
+
+    def _create_progress_info(self) -> ProgressInfo:
+        """
+            Creates the :class:`ProgressInfo` that tracks the progress of this tasking.
+
+            :returns: A new running :class:`ProgressInfo`.
+        """
+        progress = ProgressInfo(
             self._tasking_id,
             ProgressType.NumericRange,
             self.full_name,
@@ -613,6 +656,15 @@ class Tasking:
             datetime.now(),
             {},
         )
+        return progress
+
+    def _ensure_current_progress(self):
+        """
+            Creates the current progress when the tasking ends before its progress was started, for example
+            when its set-up raises.
+        """
+        if self._current_progress is None:
+            self._current_progress = self._create_progress_info()
         return
 
     def notify_progress(self, progress: ProgressInfo):
@@ -671,6 +723,8 @@ class Tasking:
 
         if self._events_endpoint is not None:
             headers = {"Content-Type": "application/json"}
+            if self._events_token is not None:
+                headers[EVENT_TOKEN_HEADER] = self._events_token
             url = f"http://{self._events_host}:{self._events_port}/"
             data = event.as_dict()
 
@@ -700,6 +754,9 @@ class Tasking:
 
         self._running = False
         self._shutdown = True
+
+        # Release a paused tasking so its thread can see the shutdown and finish (MYT-356).
+        self._pause_gate.set()
 
         return
 
@@ -782,17 +839,20 @@ class Tasking:
 
         self._logger.info(info_msg)
 
-        self._result = self.create_tasking_result(
-            self._tasking_id, self.full_name, self._parent_id, prefix
-        )
-        self._running = True
-
         try:
 
-            self.initialize_summary()
-            self.initialize_metrics()
+            try:
+                self._result = self.create_tasking_result(
+                    self._tasking_id, self.full_name, self._parent_id, prefix
+                )
+                self._running = True
 
-            sgate.set()
+                self.initialize_summary()
+                self.initialize_metrics()
+            finally:
+                # Release 'execute' even when the set-up raises, the error is reported through the result
+                # (MYT-357).
+                sgate.set()
 
             self.begin(kwparams)
 
@@ -824,13 +884,14 @@ class Tasking:
                             break
 
                     if self._shutdown:
-                        self.submit_progress()
+                        # The tasking was cancelled before it finished, there is nothing to evaluate (MYT-358).
+                        self.mark_cancelled()
                     else:
                         self.mark_progress_complete()
 
-                    # Evaluate results should raise an AssertionError if the tasking failed
-                    # to successfully complete its tasking.
-                    self.evaluate_results()
+                        # Evaluate results should raise an AssertionError if the tasking failed
+                        # to successfully complete its tasking.
+                        self.evaluate_results()
 
                     self.submit_progress()
                 except AssertionError as aerr:
@@ -845,6 +906,10 @@ class Tasking:
             self.cleanup()
 
         except BaseException as finalerr:
+            if self._result is None:
+                # 'create_tasking_result' raised, report the error with the base result type.
+                self._result = TaskingResult(self._tasking_id, self.full_name, self._parent_id, self._worker,
+                                             prefix=prefix)
             self.mark_errored(finalerr)
 
         finally:

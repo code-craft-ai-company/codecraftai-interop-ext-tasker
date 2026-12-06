@@ -20,6 +20,7 @@ import os
 import psutil
 import signal
 import sys
+import time
 import traceback
 
 
@@ -62,8 +63,13 @@ class TaskerServerDaemon(object):
     # Default maximum for the number of available file descriptors
     DEFAULT_MAXFD = 1024
 
-    # Default file mode creation mask for the daemon
-    DEFAULT_UMASK = 0
+    # Default file mode creation mask for the daemon: the logs, the PID file and the tasking output the daemon
+    # creates are not writable by the group and not accessible to other users (MYT-269).
+    DEFAULT_UMASK = 0o027
+
+    # Seconds 'stop' waits for the daemon to exit after SIGTERM before it sends SIGKILL, and the polling interval
+    DEFAULT_STOP_TIMEOUT = 30
+    DEFAULT_STOP_INTERVAL = 0.2
 
     # Default working directory for the daemon
     DEFAULT_ROOTDIR = "/"
@@ -81,7 +87,8 @@ class TaskerServerDaemon(object):
             behaviors:
             
             1. Resets the current working directory to '/'
-            2. Resets the current file creation mode mask to 0
+            2. Sets the file creation mode mask to DEFAULT_UMASK (0o027), so the files it creates are not
+               writable by the group and not accessible to other users
             3. Closes all open files (1024)
             4. Detaches from the starting terminal and redirects standard I/O streams to '/dev/null'
             
@@ -160,8 +167,8 @@ class TaskerServerDaemon(object):
         # able to unmount the file system at shutdown time.
         os.chdir(self.DEFAULT_ROOTDIR)
 
-        # We don't want to inherit the file mode creation flags from the parent process.  We
-        # give the child process complete control over the permissions
+        # We don't want to inherit the file mode creation flags from the parent process.  The daemon's
+        # files are not writable by the group and not accessible to other users.
         os.umask(self.DEFAULT_UMASK)
 
         stdin_fileno = sys.stdin.fileno()
@@ -215,14 +222,29 @@ class TaskerServerDaemon(object):
 
     def process_exists(self, process_id):
         """
-            Checks to see if a process exists
+            Checks to see if a process exists.  A process owned by another user exists (the check is not
+            permitted to signal it), an exited process that was not reaped yet (a zombie, POSIX only) does not.
         """
         result = None
         try:
             os.kill(process_id, 0)
             result = True
+        except PermissionError:
+            result = True
         except OSError:
             result = False
+
+        # Zombies (exited, not yet reaped) exist only on POSIX systems.
+        if result and os.name != "nt":
+            try:
+                if psutil.Process(process_id).status() == psutil.STATUS_ZOMBIE:
+                    result = False
+            except psutil.NoSuchProcess:
+                result = False
+            except psutil.AccessDenied:
+                # The process exists, its state is just not readable by this user.
+                pass
+
         return result
 
     def restart(self):
@@ -315,6 +337,10 @@ class TaskerServerDaemon(object):
 
         server = TaskerServer(hostname="0.0.0.0", authenticator=authenticator, logging_directory=logging_directory)
 
+        # 'stop' sends SIGTERM.  Exit through SystemExit so the server is closed and the atexit handler removes
+        # the PID file (MYT-557).
+        signal.signal(signal.SIGTERM, self._handle_sigterm)
+
         write_trace(
             self._daemon_logfile, f"Tasker calling tasker server serve_forever ..."
         )
@@ -329,12 +355,14 @@ class TaskerServerDaemon(object):
             :returns: None
         """
 
-        from ccai.xmodules.xdebugger import (
+        from ccai.xmodules.debugging import (
             DebugPyAssistant,
             PORT_DEBUGPY_ASSISTANT,
         )
 
-        endpoint = ("0.0.0.0", PORT_DEBUGPY_ASSISTANT)
+        # The debug endpoint is unauthenticated, so it only listens on the loopback interface.  Reach it
+        # through an SSH tunnel (MYT-352).
+        endpoint = ("127.0.0.1", PORT_DEBUGPY_ASSISTANT)
 
         self._debug_assistant = DebugPyAssistant("TaskerRmtDebugger", endpoint=endpoint)
 
@@ -402,6 +430,9 @@ class TaskerServerDaemon(object):
                 self._pre_daemon_logfile, "The 'Tasker Service' skipping daemonization."
             )
 
+            # Debug mode runs the service in the foreground of this process (MYT-353).
+            self.run()
+
         return
 
     def stop(self):
@@ -432,16 +463,61 @@ class TaskerServerDaemon(object):
                 self._pre_daemon_logfile, "Attempting to stop the tasker daemon ..."
             )
             os.kill(proc_id, signal.SIGTERM)
+        except ProcessLookupError:
+            proc_id = None
         except OSError as os_err:
             err_str = str(os_err)
-            if err_str.find("No such process") > 0:
-                if os.path.exists(self._pid_file):
-                    os.remove(self._pid_file)
-            else:
-                write_trace(self._pre_daemon_logfile, err_str)
-                sys.exit(1)
+            write_trace(self._pre_daemon_logfile, err_str)
+            sys.exit(1)
+
+        # Wait for the daemon to exit so a following 'start' does not see it running (MYT-557).
+        if proc_id is not None and not self._wait_for_process_exit(proc_id, self.DEFAULT_STOP_TIMEOUT):
+            write_trace(
+                self._pre_daemon_logfile,
+                f"The tasker daemon pid={proc_id} did not exit within {self.DEFAULT_STOP_TIMEOUT} seconds, killing it ...",
+            )
+            try:
+                os.kill(proc_id, getattr(signal, "SIGKILL", signal.SIGTERM))
+            except ProcessLookupError:
+                pass
+            self._wait_for_process_exit(proc_id, self.DEFAULT_STOP_TIMEOUT)
+
+        self._remove_pidfile()
 
         return
+
+    def _handle_sigterm(self, signum, frame):
+        """
+            Handles SIGTERM by exiting through :class:`SystemExit`, so the server is closed and the atexit
+            handlers (PID file removal) run.
+        """
+        write_trace(self._daemon_logfile, f"Tasker daemon received signal={signum}, exiting ...")
+        sys.exit(0)
+
+    def _wait_for_process_exit(self, process_id: int, timeout: float) -> bool:
+        """
+            Waits for a process to exit.
+
+            :param process_id: The process to wait for.
+            :param timeout: The number of seconds to wait.
+
+            :returns: ``True`` when the process exited within the timeout.
+        """
+
+        exited = False
+
+        end_time = time.time() + timeout
+        while True:
+            if not self.process_exists(process_id):
+                exited = True
+                break
+
+            if time.time() > end_time:
+                break
+
+            time.sleep(self.DEFAULT_STOP_INTERVAL)
+
+        return exited
 
     def _remove_pidfile(self):
         """

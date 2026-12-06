@@ -16,11 +16,12 @@ __credits__ = []
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 
+import hmac
 import json
 import multiprocessing
 
 import os
-import pickle
+import secrets
 import threading
 import traceback
 import weakref
@@ -49,7 +50,12 @@ from ccai.interop.protocols.tasker.taskeraspects import (
     TaskerAspects,
     DEFAULT_TASKER_ASPECTS,
 )
-from ccai.interop.protocols.tasker.tasking import Tasking, TaskingManager
+from ccai.interop.protocols.tasker.tasking import EVENT_TOKEN_HEADER, Tasking, TaskingManager
+from ccai.interop.protocols.tasker.taskerprotocol import (
+    encode_tasking_events,
+    encode_tasking_progress,
+    encode_tasking_result,
+)
 
 if TYPE_CHECKING:
     from ccai.interop.protocols.tasker.taskerservice import TaskerService
@@ -84,28 +90,54 @@ class EventNotificationHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         """
-            Handle HTTP POST callbacks containing progress events.
+            Handle HTTP POST callbacks containing progress events.  Every request is answered: an event is
+            only accepted from a tasking of this session, which proves itself with the session's event token.
         """
 
-        if "Content-Type" in self.headers:
-            content_type = self.headers["Content-Type"].lower()
-            if content_type == "application/json":
+        session = self.tasker_session
 
-                file_length = int(self.headers["Content-Length"])
+        status = HTTPStatus.ACCEPTED
 
-                content = self.rfile.read(file_length)
+        token = self.headers.get(EVENT_TOKEN_HEADER, "")
+        content_type = self.headers.get("Content-Type", "")
+        media_type = content_type.split(";", 1)[0].strip().lower()
 
+        content_length = None
+        try:
+            content_length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            content_length = None
+
+        if session is None or not hmac.compare_digest(token.encode("utf-8"), session.events_token.encode("utf-8")):
+            status = HTTPStatus.UNAUTHORIZED
+        elif media_type != "application/json":
+            status = HTTPStatus.UNSUPPORTED_MEDIA_TYPE
+        elif content_length is None or content_length < 0:
+            status = HTTPStatus.LENGTH_REQUIRED
+        else:
+            content = self.rfile.read(content_length)
+
+            event = None
+            try:
+                event = json.loads(content)
+            except ValueError:
+                status = HTTPStatus.BAD_REQUEST
+
+            if status == HTTPStatus.ACCEPTED and (not isinstance(event, dict) or "tasking-id" not in event):
+                status = HTTPStatus.BAD_REQUEST
+
+            if status == HTTPStatus.ACCEPTED:
                 try:
-                    event = json.loads(content)
-                    self.tasker_session.post_event(event)
-
-                    self.send_response(HTTPStatus.ACCEPTED, "Accepted")
-                    self.end_headers()
-                except Exception as xcpt:
+                    session.post_event(event)
+                except Exception:
                     errdetail = traceback.format_exc()
                     self._logger.error(errdetail)
-                    self.send_response(HTTPStatus.INTERNAL_SERVER_ERROR, errdetail)
-                    self.end_headers()
+                    status = HTTPStatus.INTERNAL_SERVER_ERROR
+
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
         return
 
 
@@ -169,6 +201,10 @@ class TaskerSession:
         self._events_server = None
         self._events_endpoint = None
 
+        # The taskings of this session send this token with every event they post, so other local
+        # processes cannot post events for the session's taskings.
+        self._events_token = secrets.token_urlsafe(32)
+
         return
 
     @staticmethod
@@ -197,6 +233,15 @@ class TaskerSession:
         return self._aspects
 
     @property
+    def events_token(self) -> str:
+        """
+            The token the taskings of this session send with the events they post.
+
+            :returns: The event token string.
+        """
+        return self._events_token
+
+    @property
     def last_activity(self) -> datetime:
         """
             Timestamp of the last session activity.
@@ -204,6 +249,35 @@ class TaskerSession:
             :returns: The :class:`datetime` of the most recent activity.
         """
         return self._last_activity
+
+    def is_idle_expired(self, now: Optional[datetime] = None) -> bool:
+        """
+            Indicates if the session has received no call for longer than the ``session_idle_timeout`` of its
+            aspects.  A session whose aspects have no idle timeout never expires.
+
+            :param now: The current time, defaults to :meth:`datetime.now`.
+
+            :returns: ``True`` when the session has been idle for longer than its idle timeout.
+        """
+
+        if now is None:
+            now = datetime.now()
+
+        idle_timeout = getattr(self._aspects, "session_idle_timeout", None)
+
+        expired = False
+        if idle_timeout is not None:
+            idle_seconds = (now - self._last_activity).total_seconds()
+            expired = idle_seconds > idle_timeout
+
+        return expired
+
+    def mark_activity(self):
+        """
+            Records a call on the session, which restarts its idle time.
+        """
+        self._last_activity = datetime.now()
+        return
 
     @property
     def output_directory(self):
@@ -279,26 +353,33 @@ class TaskerSession:
 
     def dispose_tasking(self, tasking_id: str):
         """
-            Dispose of a tasking and release its resources.
+            Dispose of a tasking and release its resources.  The tasking is only shut down while it may still
+            be running; the process of a finished tasking is already gone.
             
             :param tasking_id: Identifier of the tasking to dispose.
         """
 
+        task: Optional[Tasking] = None
+        tstatus = None
+
         self._session_lock.acquire()
-
         try:
-            if tasking_id in self.taskings:
-
-                task: Tasking = self.taskings[tasking_id]
-                del self.taskings[tasking_id]
-
-                self._session_lock.release()
-                try:
-                    task.shutdown()
-                finally:
-                    self._session_lock.acquire()
+            task = self._taskings_table.pop(tasking_id, None)
+            tstatus = self._status_table.pop(tasking_id, None)
+            self._results_table.pop(tasking_id, None)
+            self._progress_table.pop(tasking_id, None)
+            self._events_table.pop(tasking_id, None)
         finally:
             self._session_lock.release()
+
+        if task is not None:
+            may_be_running = True
+            if tstatus is not None:
+                tstatus = self._coerce_progress_code(tstatus)
+                may_be_running = tstatus in [ProgressCode.NotStarted, ProgressCode.Paused, ProgressCode.Running]
+
+            if may_be_running:
+                task.shutdown()
 
         return
 
@@ -459,6 +540,7 @@ class TaskerSession:
                 self._notify_url,
                 self._notify_headers,
                 aspects=aspects,
+                events_token=self._events_token,
             )
 
             self._session_lock.acquire()
@@ -505,7 +587,7 @@ class TaskerSession:
             
             :param tasking_id: Identifier of the tasking to query.
             
-            :returns: Pickled list of event dictionaries.
+            :returns: JSON document of the list of event dictionaries.
         """
 
         events = []
@@ -517,7 +599,7 @@ class TaskerSession:
         finally:
             self._session_lock.release()
 
-        events_str = pickle.dumps(events)
+        events_str = encode_tasking_events(events)
 
         return events_str
 
@@ -527,7 +609,8 @@ class TaskerSession:
             
             :param tasking_id: Identifier of the tasking to query.
             
-            :returns: Pickled :class:`ProgressInfo` or ``None``.
+            :returns: JSON document of the :class:`ProgressInfo` (or of the :class:`TaskingResult` of a
+                      finished tasking) or ``None``.
         """
 
         progress = None
@@ -539,9 +622,7 @@ class TaskerSession:
         finally:
             self._session_lock.release()
 
-        progress_str = None
-        if progress is not None:
-            progress_str = pickle.dumps(progress)
+        progress_str = encode_tasking_progress(progress)
 
         return progress_str
 
@@ -551,7 +632,7 @@ class TaskerSession:
             
             :param tasking_id: Identifier of the tasking whose result is requested.
             
-            :returns: Pickled :class:`TaskingResult` data.
+            :returns: JSON document of the :class:`TaskingResult`.
         """
 
         self._session_lock.acquire()
@@ -575,7 +656,7 @@ class TaskerSession:
         finally:
             self._session_lock.release()
 
-        result_str = pickle.dumps(result)
+        result_str = encode_tasking_result(result)
 
         return result_str
 
@@ -685,7 +766,12 @@ class TaskerSession:
                 ]:
                     tasking.shutdown()
         finally:
-            events_server.shutdown()
+            if events_server is not None:
+                try:
+                    events_server.shutdown()
+                finally:
+                    # Release the listening socket as well (MYT-737).
+                    events_server.server_close()
         
         return
         

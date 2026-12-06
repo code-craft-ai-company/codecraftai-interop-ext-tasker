@@ -12,7 +12,7 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import List, Optional, Type, Union
+from typing import Any, List, Optional, Type, Union
 
 
 import logging
@@ -41,6 +41,7 @@ from ccai.interop.protocols.tasker.taskerservermanager import (
     spawn_tasking_server_process,
 )
 from ccai.interop.protocols.tasker.taskingevent import TaskingEvent
+from ccai.interop.protocols.tasker.taskerprotocol import TaskerTlsMaterial
 
 from ccai.xmodules.xformatting import indent_lines_list
 
@@ -77,11 +78,12 @@ class TaskerController:
     @property
     def tasker_clients(self) -> List[INetworkClient]:
         """
-            List of network clients associated with tasker nodes.
+            List of network clients associated with tasker nodes.  Nodes that are not backed by a network
+            client (the local nodes of a :class:`ProcessTaskerController`) have no entry.
 
             :returns: A list of :class:`INetworkClient` objects.
         """
-        clients = [tn.client for tn in self._tasker_nodes]
+        clients = [tn.client for tn in self._tasker_nodes if isinstance(tn, TaskerClientNode)]
         return clients
 
     @property
@@ -233,20 +235,33 @@ class TaskerController:
         taskings_log_level: Optional[int] = None,
     ):
         """
-            Reconfigure logging for all tasker nodes.
-            
-            :param logging_directory: Directory for controller logs.
-            :param logging_level: Logging level for controller logs.
-            :param taskings_log_directory: Directory for task logs.
-            :param taskings_log_level: Logging level for task logs.
+            Reconfigure the service logging of all tasker nodes.
+
+            Tasking logs follow the output directory and log level of the session the tasking runs in, so the
+            tasker service has no separate tasking log settings.  ``taskings_log_directory`` and
+            ``taskings_log_level`` are kept for compatibility and are rejected when given.
+
+            :param logging_directory: Directory for the tasker service logs on the nodes.
+            :param logging_level: Logging level for the tasker service logs on the nodes.
+            :param taskings_log_directory: Not supported, must be ``None``.
+            :param taskings_log_level: Not supported, must be ``None``.
+
+            :raises SemanticError: When ``taskings_log_directory`` or ``taskings_log_level`` is given.
         """
+
+        if taskings_log_directory is not None or taskings_log_level is not None:
+            errmsg_lines = [
+                "The tasker service has no separate tasking log settings, 'taskings_log_directory' and",
+                "'taskings_log_level' are not supported. Tasking logs follow the 'output_directory' and 'log_level'",
+                "passed when the tasker network (the node sessions) is started.",
+            ]
+            errmsg = os.linesep.join(errmsg_lines)
+            raise SemanticError(errmsg)
 
         for node in self._tasker_nodes:
             node.reinitialize_logging(
                 logging_directory=logging_directory,
                 logging_level=logging_level,
-                taskings_log_directory=taskings_log_directory,
-                taskings_log_level=taskings_log_level,
             )
 
         return
@@ -330,6 +345,10 @@ class TaskerController:
                         break
 
                 if not has_fired:
+                    # A finished tasking will never fire the event, stop waiting for it (MYT-351).
+                    if np.is_task_complete():
+                        self._raise_completed_without_event(np, event_name)
+
                     not_ready.append(np)
 
             if len(not_ready) == 0:
@@ -394,28 +413,19 @@ class TaskerController:
                 np = wait_on.pop()
 
                 events = np.get_events()
-                completed = np.is_task_complete()
-                if completed and len(events) == 0:
-                    err_msg_lines = [
-                        f"Task is complete but we are still waiting on event name={event_name}. A task likely had an error."
-                        "TASK RESULT:"
-                    ]
 
-                    result = np.get_result()
-                    result_fmt_lines = result.format_result()
-                    result_fmt_lines = indent_lines_list(result_fmt_lines, 1)
-
-                    err_msg_lines.extend(result_fmt_lines)
-
-                    err_msg = os.linesep.join(err_msg_lines)
-                    raise RuntimeError(err_msg)
-
+                has_fired = False
                 ev: TaskingEvent
                 for ev in events:
                     if ev.event_name == event_name:
                         events_found.append(ev)
                         ready.append(np)
+                        has_fired = True
                         break
+
+                # A finished tasking that has not fired the event never will (MYT-351).
+                if not has_fired and np.is_task_complete():
+                    self._raise_completed_without_event(np, event_name)
 
             if len(ready) > 0:
                 # We are done, we are only waiting for any node to report
@@ -507,6 +517,30 @@ class TaskerController:
             results.append(nxtres)
 
         return results
+
+    def _raise_completed_without_event(self, promise: TaskingResultPromise, event_name: str):
+        """
+            Raises the error for a tasking that finished without firing the event that is waited for.
+
+            :param promise: The promise of the finished tasking.
+            :param event_name: The name of the event that is waited for.
+
+            :raises RuntimeError: Always, with the formatted result of the tasking.
+        """
+
+        err_msg_lines = [
+            f"Task is complete but we are still waiting on event name={event_name}. A task likely had an error.",
+            "TASK RESULT:"
+        ]
+
+        result = promise.get_result()
+        result_fmt_lines = result.format_result()
+        result_fmt_lines = indent_lines_list(result_fmt_lines, 1)
+
+        err_msg_lines.extend(result_fmt_lines)
+
+        err_msg = os.linesep.join(err_msg_lines)
+        raise RuntimeError(err_msg)
 
 
 class ProcessTaskerController(TaskerController):
@@ -609,14 +643,29 @@ class ClientTaskerController(TaskerController):
         self,
         logging_directory: Optional[str] = None,
         aspects: Optional[TaskerAspects] = DEFAULT_TASKER_ASPECTS,
+        *,
+        tls_credential: Optional[Any] = None,
     ):
         """
             Initialize a :class:`ClientTaskerController`.
 
+            The tasker daemons on the clients only accept mutual-TLS connections.  Pass the landscape
+            credential entry that holds the controller's client certificate (``certfile``), its private key
+            (``keyfile``) and the CA bundle that signed the node certificates (``ca_certs``).  The certificates
+            are supplied by the operator; the tasker package never creates a CA.
+
             :param logging_directory: Directory where client logs are written.
             :param aspects: Default tasker aspects used when executing tasks.
+            :param tls_credential: The credential entry with the mutual-TLS material for the tasker nodes.
+
+            :raises ConfigurationError: When the credential does not provide all of the TLS material.
         """
         super().__init__(logging_directory=logging_directory, aspects=aspects)
+
+        self._tls_material = None
+        if tls_credential is not None:
+            self._tls_material = TaskerTlsMaterial.from_credential(tls_credential)
+
         return
 
     def start_tasker_network(
@@ -650,11 +699,23 @@ class ClientTaskerController(TaskerController):
 
         self._network_started = True
 
+        tls_kwargs = {}
+        if self._tls_material is not None:
+            tls_kwargs = {
+                "keyfile": self._tls_material.keyfile,
+                "certfile": self._tls_material.certfile,
+                "ca_certs": self._tls_material.ca_certs,
+            }
+
         for cidx, cl in enumerate(clients):
-            node = TaskerClientNode(client=cl, ipaddr=cl.ipaddr, port=TASKER_PORT)
+            node = TaskerClientNode(client=cl, ipaddr=cl.ipaddr, port=TASKER_PORT, **tls_kwargs)
 
             worker = cl.ipaddr
             wref = str(cidx)
+
+            # This controller takes the node over: close the sessions left behind by a controller that ended
+            # without closing its session, so they do not hold the node's session slot (MYT-355).
+            node.session_close_all()
 
             node.session_open(
                 worker=worker,

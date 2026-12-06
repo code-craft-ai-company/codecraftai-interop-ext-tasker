@@ -24,6 +24,10 @@ DEFAULT_INACTIVITY_INTERVAL = 0.5
 
 DEFAULT_PROGRESS_INTERVAL = 30
 
+# A tasker session that receives no call for this many seconds is expired by the tasker service the next time
+# a session is opened, so a controller that died without closing its session does not lock the node.
+DEFAULT_SESSION_IDLE_TIMEOUT = 60 * 60  # 1 Hour
+
 from ccai.aspects.aspects import Aspects as AspectsBase
 from ccai.testbase.results.model.progressdelivery import ProgressDeliveryMethod
 
@@ -41,6 +45,7 @@ class TaskerAspects(AspectsBase):
         inactivity_interval: Optional[float] = DEFAULT_INACTIVITY_INTERVAL,
         progress_delivery: Optional[Dict[str, float]] = None,
         sync_request_timeout: Optional[float] = None,
+        session_idle_timeout: Optional[float] = DEFAULT_SESSION_IDLE_TIMEOUT,
     ):
         """
             Constructs a :class:`TaskerAspects` object describing task execution parameters.
@@ -51,6 +56,8 @@ class TaskerAspects(AspectsBase):
             :param inactivity_interval: Polling interval for inactivity checks.
             :param progress_delivery: Progress delivery settings.
             :param sync_request_timeout: Timeout for synchronous requests.
+            :param session_idle_timeout: Seconds without a call after which the tasker service may expire a
+                                         session opened with these aspects, ``None`` to never expire it.
         """
 
         super().__init__(completion_interval=completion_interval, completion_timeout=completion_timeout)
@@ -59,6 +66,7 @@ class TaskerAspects(AspectsBase):
         self.inactivity_interval = inactivity_interval
         self.progress_delivery = progress_delivery
         self.sync_request_timeout = sync_request_timeout
+        self.session_idle_timeout = session_idle_timeout
         return
 
     def as_dict(self) -> dict:
@@ -74,6 +82,7 @@ class TaskerAspects(AspectsBase):
             "inactivity_interval": self.inactivity_interval,
             "progress_delivery": self.progress_delivery,
             "sync_request_timeout": self.sync_request_timeout,
+            "session_idle_timeout": self.session_idle_timeout,
         }
         return data
 
