@@ -381,10 +381,10 @@ def test_execute_returns_and_reports_an_error_when_setup_raises():
     return
 
 
-def test_cancelled_tasking_is_errored_with_reason_cancelled():
+def test_cancelled_tasking_is_cancelled():
     """
-        MYT-358: a tasking stopped through shutdown() (cancel) is not reported as PASSED; it is recorded as
-        ERRORED with the reason 'cancelled'.
+        MYT-358: a tasking stopped through shutdown() (cancel) is reported as CANCELLED, not as PASSED or ERRORED,
+        and keeps CANCELLED through finalize().
     """
     task = _create_typed_tasking(LoopingTasking)
     pqueue = queue.Queue()
@@ -395,10 +395,31 @@ def test_cancelled_tasking_is_errored_with_reason_cancelled():
     task._task_thread.join(3)
 
     result = task.result
-    testbase.assert_equal(result.result_code, ResultCode.ERRORED)
-    testbase.assert_equal(result.errors[-1].extype, tasking_module.TASKING_CANCELLED_EXTYPE)
-    testbase.assert_equal(result.errors[-1].exargs, [tasking_module.TASKING_CANCELLED_REASON])
-    testbase.assert_equal(task.task_status, ProgressCode.Errored)
+    testbase.assert_equal(result.result_code, ResultCode.CANCELLED)
+    testbase.assert_equal(result.errors, [])
+    testbase.assert_equal(result.failures, [])
+    testbase.assert_equal(task.task_status, ProgressCode.Cancelled)
+    return
+
+
+def test_cancelled_tasking_reports_cancelled_progress_before_its_result():
+    """
+        MYT-358: the last progress a cancelled tasking submits is Cancelled, followed by its CANCELLED result.
+    """
+    task = _create_typed_tasking(LoopingTasking)
+    pqueue = queue.Queue()
+
+    task.execute(pqueue, {})
+    time.sleep(0.2)
+    task.shutdown()
+    task._task_thread.join(3)
+
+    items = []
+    while not pqueue.empty():
+        items.append(pqueue.get_nowait())
+
+    testbase.assert_equal(items[-1].result_code, ResultCode.CANCELLED)
+    testbase.assert_equal(items[-2].status, ProgressCode.Cancelled)
     return
 
 

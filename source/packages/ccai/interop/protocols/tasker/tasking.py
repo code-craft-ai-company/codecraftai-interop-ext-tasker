@@ -56,11 +56,10 @@ from ccai.interop.protocols.tasker.taskingevent import TaskingEvent
 # The HTTP header a tasking uses to send its session's event token with the events it posts.
 EVENT_TOKEN_HEADER = "X-Tasker-Event-Token"
 
-# The exception type and argument recorded as the error of a tasking that was cancelled (shut down) before it
-# finished.  A cancelled tasking is reported as ERRORED.
+# DEPRECATED (kept for compatibility with 1.5.0, no longer used): the exception type and argument that 1.5.0
+# recorded as the error of a cancelled tasking.  A cancelled tasking is now reported as CANCELLED (MYT-358).
 TASKING_CANCELLED_EXTYPE = "TaskingCancelled"
 TASKING_CANCELLED_REASON = "cancelled"
-
 
 def instantiate_tasking(
     worker: str,
@@ -553,17 +552,16 @@ class Tasking:
 
     def mark_cancelled(self):
         """
-            Records that the tasking was cancelled (shut down) before it finished.  The cancellation is recorded
-            as an error with the reason ``cancelled``, so the tasking is reported as ERRORED and not as PASSED.
+            Records that the tasking was cancelled (shut down) before it finished.  The result is marked with
+            :meth:`ResultNode.mark_cancelled`, so it is still CANCELLED after :meth:`finalize` (an error or a
+            failure recorded later takes precedence), and the progress is reported as ``Cancelled``.
         """
 
-        tbdetail = TracebackDetail(extype=TASKING_CANCELLED_EXTYPE, exargs=[TASKING_CANCELLED_REASON], traces=[])
+        self._logger.warning("The tasking was cancelled before it finished.")
 
-        self._logger.error(f"The tasking was {TASKING_CANCELLED_REASON} before it finished.")
+        self._result.mark_cancelled()
 
-        self._result.add_error(tbdetail)
-
-        self.mark_progress_errored()
+        self.mark_progress_cancelled()
         return
 
     def mark_failed(self, err: BaseException):
@@ -581,6 +579,16 @@ class Tasking:
 
         self.mark_progress_failed()
         self._progress_queue.put_nowait(self._current_progress)
+        return
+
+    def mark_progress_cancelled(self):
+        """
+            The `mark_progress_cancelled` method is called to generate a :class:`ProgressInfo` cancelled.
+        """
+        self._ensure_current_progress()
+        self._task_status = ProgressCode.Cancelled
+        self._current_progress.when = datetime.now()
+        self._current_progress.status = ProgressCode.Cancelled
         return
 
     def mark_progress_complete(self):

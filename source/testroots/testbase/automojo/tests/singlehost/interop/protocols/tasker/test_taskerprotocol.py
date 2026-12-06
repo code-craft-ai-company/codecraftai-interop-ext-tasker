@@ -14,6 +14,8 @@ from ccai.errors.exceptions import ConfigurationError
 from ccai.testbase.results.model.progresscode import ProgressCode
 from ccai.testbase.results.model.progressinfo import ProgressInfo
 from ccai.testbase.results.model.progresstype import ProgressType
+from ccai.testbase.results.model.resultcode import ResultCode
+from ccai.testbase.results.model.taskingresult import TaskingResult
 
 from ccai.interop.protocols.tasker.taskerexceptions import TaskerProtocolVersionError
 from ccai.interop.protocols.tasker.taskerprotocol import (
@@ -21,9 +23,11 @@ from ccai.interop.protocols.tasker.taskerprotocol import (
     TaskerTlsMaterial,
     decode_tasking_events,
     decode_tasking_progress,
+    decode_tasking_result,
     encode_json_value,
     encode_tasking_events,
     encode_tasking_progress,
+    encode_tasking_result,
     verify_tasker_protocol_version,
 )
 
@@ -59,6 +63,32 @@ def test_progress_and_events_round_trip() -> None:
 
     events = decode_tasking_events(encode_tasking_events([{"tasking-id": "tid", "event-name": "ready", "payload": {"a": 1}}]))
     testbase.assert_equal([(ev.tasking_id, ev.event_name, ev.payload) for ev in events], [("tid", "ready", {"a": 1})])
+    return
+
+
+def test_cancelled_progress_and_result_round_trip() -> None:
+    """
+        MYT-358: the Cancelled progress code and a CANCELLED tasking result survive the JSON payloads, and the
+        rebuilt result is still CANCELLED when it is finalized again.
+    """
+    progress = ProgressInfo("tid", ProgressType.NumericRange, "mod@Task", ProgressType.NumericRange, 0, 0, 0,
+                            ProgressCode.Cancelled, datetime.now(), {})
+    rebuilt_progress = decode_tasking_progress(encode_tasking_progress(progress))
+    testbase.assert_equal(rebuilt_progress.status, ProgressCode.Cancelled)
+
+    result = TaskingResult("tid", "mod@Task", "pid", "worker")
+    result.mark_cancelled()
+    result.finalize()
+
+    for rebuilt in (decode_tasking_result(encode_tasking_result(result)),
+                    decode_tasking_progress(encode_tasking_progress(result))):
+        testbase.assert_true(isinstance(rebuilt, TaskingResult), "the result is rebuilt as a TaskingResult")
+        testbase.assert_equal(rebuilt.result_code, ResultCode.CANCELLED)
+        testbase.assert_equal(rebuilt.start, result.start)
+        testbase.assert_equal(rebuilt.stop, result.stop)
+
+        rebuilt.finalize()
+        testbase.assert_equal(rebuilt.result_code, ResultCode.CANCELLED)
     return
 
 
