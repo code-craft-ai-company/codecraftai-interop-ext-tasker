@@ -24,10 +24,7 @@ from ccai.errors.exceptions import ConfigurationError
 from ccai.errors.xtraceback import OriginDetail, TraceDetail, TracebackDetail
 
 from ccai.testbase.results.model.progressinfo import ProgressInfo
-from ccai.testbase.results.model.resultcode import ResultCode
 from ccai.testbase.results.model.taskingresult import TaskingResult
-
-from ccai.xmodules.xdatetime import parse_datetime
 
 from ccai.interop.protocols.tasker.taskerexceptions import TaskerProtocolVersionError
 from ccai.interop.protocols.tasker.taskingevent import TaskingEvent
@@ -36,6 +33,8 @@ from ccai.interop.protocols.tasker.taskingevent import TaskingEvent
 # Version 1 exchanged pickled objects.  Version 2 exchanges JSON documents only, so a node cannot make the
 # controller run code by returning a crafted payload.  The controller and the nodes are upgraded in lockstep;
 # a mismatch is detected when a session is opened and fails with a :class:`TaskerProtocolVersionError`.
+# The 'Cancelled' progress code and the CANCELLED result of a cancelled tasking (MYT-358) travel in the same
+# version 2 documents; both ends need codecraftai-testbase>=1.6.0 to decode them, which the package requires.
 TASKER_PROTOCOL_VERSION = 2
 
 PAYLOAD_KIND_PROGRESS = "progress"
@@ -225,36 +224,19 @@ def traceback_detail_from_dict(data: Dict[str, Any]) -> TracebackDetail:
 
 def tasking_result_from_dict(data: Dict[str, Any]) -> TaskingResult:
     """
-        Rebuilds a :class:`TaskingResult` from the dictionary created by :meth:`TaskingResult.as_dict`.
+        Rebuilds a :class:`TaskingResult` from the dictionary created by :meth:`TaskingResult.as_dict`, with
+        :meth:`TaskingResult.from_dict`.  A CANCELLED result is restored as a cancellation, so finalizing it
+        again keeps CANCELLED (MYT-358).
 
         :param data: The result dictionary.
 
         :returns: The rebuilt :class:`TaskingResult`.
+
+        :raises KeyError: When a required key is missing.
+        :raises ValueError: When 'result' does not name a :class:`ResultCode` member.
     """
 
-    tresult = TaskingResult(data["instance"], data["name"], data["parent"], data["worker"],
-                            result_code=ResultCode[data["result"]], prefix=data["prefix"])
-
-    # TaskingResult offers no setters for its start and stop times.
-    tresult._start = parse_datetime(data["start"])
-    if data.get("stop"):
-        tresult._stop = parse_datetime(data["stop"])
-
-    tresult.add_return_value(data.get("rvalue"))
-
-    detail = data.get("detail", {})
-
-    for edata in detail.get("errors", []):
-        tresult.add_error(traceback_detail_from_dict(edata))
-
-    for fdata in detail.get("failures", []):
-        tresult.add_failure(traceback_detail_from_dict(fdata))
-
-    for warn_lines in detail.get("warnings", []):
-        tresult.add_warning(warn_lines)
-
-    if "documentation" in detail:
-        tresult.set_documentation(detail["documentation"])
+    tresult = TaskingResult.from_dict(data)
 
     return tresult
 
@@ -305,7 +287,8 @@ class TaskerTlsMaterial:
     def from_credential(cls, credential: Any) -> "TaskerTlsMaterial":
         """
             Creates the TLS material from a landscape credential entry that exposes ``certfile``, ``keyfile``
-            and ``ca_certs`` attributes.
+            and ``ca_certs`` attributes, such as a credential of the ``mutual-tls`` category
+            (codecraftai-credentials 1.4.0 ``MutualTlsCredential``).
 
             :param credential: The credential object.
 

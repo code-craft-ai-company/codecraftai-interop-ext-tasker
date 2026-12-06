@@ -647,6 +647,7 @@ class TaskerSession:
                         ProgressCode.Completed,
                         ProgressCode.Errored,
                         ProgressCode.Failed,
+                        ProgressCode.Cancelled,
                     ]:
                         errmsg = f"The task for tasking_id='{tasking_id}' is not in a completed state. The results are not yet available."
                         raise SemanticError(errmsg)
@@ -701,6 +702,7 @@ class TaskerSession:
                     ProgressCode.Completed,
                     ProgressCode.Errored,
                     ProgressCode.Failed,
+                    ProgressCode.Cancelled,
                 ]:
                     if tasking_id in self._results_table:
                         complete_and_ready = True
@@ -877,6 +879,9 @@ class TaskerSession:
                                 self._status_table[tasking_id] = ProgressCode.Errored
                             elif len(result.failures) > 0:
                                 self._status_table[tasking_id] = ProgressCode.Failed
+                            elif result.result_code == ResultCode.CANCELLED:
+                                # A cancelled tasking (MYT-358) is reported as Cancelled, not Completed.
+                                self._status_table[tasking_id] = ProgressCode.Cancelled
                             else:
                                 self._status_table[tasking_id] = ProgressCode.Completed
 

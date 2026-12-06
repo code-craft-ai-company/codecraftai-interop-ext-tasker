@@ -27,6 +27,7 @@ from ccai.credentials.sshcredential import SshCredential
 from ccai.xmodules.xformatting import format_command_result
 
 from ccai.landscaping.clients.clientsourcepackager import ClientSourcePackager
+from ccai.landscaping.clients.linux.ext.configureext import sudo_config_file_for_user
 from ccai.interop.protocols.ssh.sshsession import SshSession
 
 import ccai.interop.protocols.tasker.taskerservice as tasker_service
@@ -53,7 +54,8 @@ FILENAME_TASKER_TLS_CA = "tasker-tls-ca.pem"
 
 TASKER_TLS_CONFIG_KEYS = ("TlsCertFile", "TlsKeyFile", "TlsCaCerts")
 
-# Replaces a password in a command line that is reported in an error or a log.
+# DEPRECATED (kept for compatibility with 1.5.0): replaces the password in a command line built by the
+# deprecated :func:`create_sudo_stdin_command` for reporting.
 REDACTED_PASSWORD = "***"
 
 # The user names accepted for the sudoers entry written by 'enabled_no_password_sudo'.
@@ -64,6 +66,11 @@ def create_sudo_stdin_command(sudo_password: str, command: str, *, redact_passwo
     """
         Builds a command line that runs ``command`` with ``sudo -S``, feeding the password to sudo through a
         pipe.  The password is quoted so the remote shell passes it as one literal argument.
+
+        .. deprecated:: 1.6.0
+            This puts the password on the command line, where it shows in the remote process list and in
+            command logging.  Use :func:`create_sudo_command_for_stdin` and pass the password with
+            ``run_cmd(..., stdin=create_sudo_stdin_input(password))`` instead.
 
         :param sudo_password: The sudo password.
         :param command: The command line to run with sudo; its arguments must already be quoted.
@@ -77,6 +84,38 @@ def create_sudo_stdin_command(sudo_password: str, command: str, *, redact_passwo
     cmdline = f"printf '%s\\n' {shlex.quote(password)} | sudo -S {command}"
 
     return cmdline
+
+
+def create_sudo_command_for_stdin(command: str) -> str:
+    """
+        Builds a command line that runs ``command`` with ``sudo -S``, which reads the password from the
+        command's standard input.  Pass the password with ``run_cmd(..., stdin=create_sudo_stdin_input(password))``;
+        it is never part of the command line, so it does not show in the remote process list, logs or errors.
+        The empty prompt (``-p ''``) keeps sudo's password prompt out of stderr.
+
+        :param command: The command line to run with sudo; its arguments must already be quoted.
+
+        :returns: The command line.
+    """
+
+    cmdline = f"sudo -S -p '' {command}"
+
+    return cmdline
+
+
+def create_sudo_stdin_input(sudo_password: str) -> str:
+    """
+        Creates the standard input for a command built with :func:`create_sudo_command_for_stdin`: the password
+        followed by the newline ``sudo -S`` reads up to.
+
+        :param sudo_password: The sudo password.
+
+        :returns: The text for the ``stdin`` parameter of ``run_cmd``.
+    """
+
+    rtnval = sudo_password + "\n"
+
+    return rtnval
 
 
 class ConfigureExt:
@@ -116,7 +155,8 @@ class ConfigureExt:
 
             The tasker daemon only serves mutual TLS.  Pass the node's operator-supplied certificate, private key
             and the CA bundle that signed the controller's client certificate, either as a landscape credential
-            entry (``tls_credential`` with ``certfile``, ``keyfile`` and ``ca_certs``) or as the local file paths
+            entry (``tls_credential`` with ``certfile``, ``keyfile`` and ``ca_certs``, for example a ``mutual-tls``
+            credential, codecraftai-credentials 1.4.0 ``MutualTlsCredential``) or as the local file paths
             ``tls_certfile``, ``tls_keyfile`` and ``tls_ca_certs``.  The files are deployed to /opt/tasker and the
             'TlsCertFile', 'TlsKeyFile' and 'TlsCaCerts' settings are written to tasker.conf.  No certificate or
             CA is created.  Without TLS material, ``config`` must already carry the three settings.
@@ -312,8 +352,9 @@ class ConfigureExt:
         """
             Enables passwordless sudo for a given user on the remote machine.
 
-            The password is passed to ``sudo -S`` quoted, and the commands reported in errors have the password
-            replaced by ``***``.
+            The password is written to the standard input of ``sudo -S`` (MYT-007), so it is never part of a
+            command line, a log or an error.  The commands run on a non-interactive session without a PTY, which
+            gives each command its own exec channel and standard input.
 
             :param sudo_username: User name that should be granted sudo access.
             :param sudo_password: Password for the sudo user, required when ``sudo_username`` is given.
@@ -344,42 +385,39 @@ class ConfigureExt:
             errmsg = f"The sudo user name {sudo_username!r} is not a valid user name for a sudoers entry."
             raise ConfigurationError(errmsg)
 
-        fill_dict = {"username": sudo_username}
-        user_cfg_file = TEMPLATE_FILE_SUDO_CONFIG.format(**fill_dict)
+        # The drop-in is named so that sudo reads it, also for user names with '.' or '~' (MYT-864)
+        user_cfg_file = sudo_config_file_for_user(sudo_username)
         quoted_cfg_file = shlex.quote(user_cfg_file)
 
-        with client.ssh.open_session(basis_session=basis_session) as session:
+        sudo_stdin = create_sudo_stdin_input(sudo_password)
+
+        # 'stdin' needs a non-interactive session without a PTY: each command then runs on its own exec channel.
+        with client.ssh.open_session(basis_session=basis_session, interactive=False, pty_params=None) as session:
 
             file_exists_script = f"[[ -f {quoted_cfg_file} ]] && echo 0 || echo 1"
-            sudo_file_exists_args = f"bash -c {shlex.quote(file_exists_script)}"
-            sudo_file_exists_cmd = create_sudo_stdin_command(sudo_password, sudo_file_exists_args)
-            status, stdout, stderr = session.run_cmd(sudo_file_exists_cmd)
+            sudo_file_exists_cmd = create_sudo_command_for_stdin(f"bash -c {shlex.quote(file_exists_script)}")
+            status, stdout, stderr = session.run_cmd(sudo_file_exists_cmd, stdin=sudo_stdin)
             if status != 0 or stdout.strip() not in ["0", "1"]:
-                report_cmd = create_sudo_stdin_command(sudo_password, sudo_file_exists_args, redact_password=True)
                 errmsg = format_command_result(f"Error while checking for the sudo config of user `{sudo_username}`.",
-                                               report_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
+                                               sudo_file_exists_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
                 raise CommandError(errmsg, status, stdout, stderr)
 
             if stdout.strip() == "1":
 
-                sudo_grp_args = f"usermod -aG sudo {shlex.quote(sudo_username)}"
-                sudo_grp_cmd = create_sudo_stdin_command(sudo_password, sudo_grp_args)
-                status, stdout, stderr = session.run_cmd(sudo_grp_cmd)
+                sudo_grp_cmd = create_sudo_command_for_stdin(f"usermod -aG sudo {shlex.quote(sudo_username)}")
+                status, stdout, stderr = session.run_cmd(sudo_grp_cmd, stdin=sudo_stdin)
                 if status != 0:
-                    report_cmd = create_sudo_stdin_command(sudo_password, sudo_grp_args, redact_password=True)
                     errmsg = format_command_result(f"Error while attempting to add `{sudo_username}` to the 'sudo' user group.",
-                                                report_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
+                                                sudo_grp_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
                     raise CommandError(errmsg, status, stdout, stderr)
 
                 sudoers_line = f"{sudo_username} ALL=(ALL) NOPASSWD: ALL"
                 sudo_user_cfg_script = f"echo {shlex.quote(sudoers_line)} | EDITOR='tee -a' visudo -f {quoted_cfg_file}"
-                sudo_user_cfg_args = f"bash -c {shlex.quote(sudo_user_cfg_script)}"
-                sudo_user_cfg_cmd = create_sudo_stdin_command(sudo_password, sudo_user_cfg_args)
-                status, stdout, stderr = session.run_cmd(sudo_user_cfg_cmd)
+                sudo_user_cfg_cmd = create_sudo_command_for_stdin(f"bash -c {shlex.quote(sudo_user_cfg_script)}")
+                status, stdout, stderr = session.run_cmd(sudo_user_cfg_cmd, stdin=sudo_stdin)
                 if status != 0:
-                    report_cmd = create_sudo_stdin_command(sudo_password, sudo_user_cfg_args, redact_password=True)
                     errmsg = format_command_result(f"Error while installing sudo config for user `{sudo_username}`.",
-                                                report_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
+                                                sudo_user_cfg_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
                     raise CommandError(errmsg, status, stdout, stderr)
         
         return

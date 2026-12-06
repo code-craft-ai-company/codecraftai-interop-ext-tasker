@@ -651,7 +651,8 @@ class ClientTaskerController(TaskerController):
 
             The tasker daemons on the clients only accept mutual-TLS connections.  Pass the landscape
             credential entry that holds the controller's client certificate (``certfile``), its private key
-            (``keyfile``) and the CA bundle that signed the node certificates (``ca_certs``).  The certificates
+            (``keyfile``) and the CA bundle that signed the node certificates (``ca_certs``), for example a
+            ``mutual-tls`` credential (codecraftai-credentials 1.4.0 ``MutualTlsCredential``).  The certificates
             are supplied by the operator; the tasker package never creates a CA.
 
             :param logging_directory: Directory where client logs are written.

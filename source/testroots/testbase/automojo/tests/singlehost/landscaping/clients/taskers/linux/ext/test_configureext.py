@@ -1,6 +1,6 @@
 """
-    Regression tests for :class:`ConfigureExt` and the tasker systemd unit template: the sudo password is quoted
-    on the remote command line and redacted from errors (MYT-007), the unit is staged in private directories
+    Regression tests for :class:`ConfigureExt` and the tasker systemd unit template: the sudo password goes to
+    ``sudo -S`` over the command's standard input, never on a command line or in an error (MYT-007), the unit is staged in private directories
     locally (MYT-270) and on the node (MYT-295), the unit declares its runtime directory (MYT-556) and the
     operator-supplied mutual-TLS material of the node is deployed and configured (MYT-041).  The client and the
     SSH session are small fakes that script the ``run_cmd`` results.
@@ -19,6 +19,7 @@ from ccai.landscaping.clients.taskers.linux.ext.configureext import (
     ConfigureExt,
     FILE_TASKER_SERVICE_SVC_TEMPLATE,
     REDACTED_PASSWORD,
+    create_sudo_stdin_command,
 )
 
 
@@ -53,6 +54,7 @@ class FakeSession:
         self.results = list(results or [])
         self.overrides = dict(overrides or {})
         self.commands: List[str] = []
+        self.stdins: List[Optional[str]] = []
         self.pushes: List[PushRecord] = []
         return
 
@@ -64,6 +66,7 @@ class FakeSession:
 
     def run_cmd(self, command: str, *args, **kwargs) -> Tuple[int, str, str]:
         self.commands.append(command)
+        self.stdins.append(kwargs.get("stdin"))
 
         rtnval = (0, "", "")
         for prefix, result in self.overrides.items():
@@ -91,9 +94,11 @@ class FakeSsh:
 
     def __init__(self, session: FakeSession):
         self._session = session
+        self.open_kwargs: List[Dict[str, object]] = []
         return
 
-    def open_session(self, basis_session: Optional[object] = None) -> FakeSession:
+    def open_session(self, basis_session: Optional[object] = None, **kwargs) -> FakeSession:
+        self.open_kwargs.append(dict(kwargs))
         return self._session
 
 
@@ -117,9 +122,10 @@ def _raises(func: Callable, extype) -> Optional[BaseException]:
     return rtnval
 
 
-def test_sudo_password_is_passed_quoted():
+def test_sudo_password_goes_over_stdin():
     """
-        MYT-007: the password reaches the remote shell as one quoted argument, never interpolated raw.
+        MYT-007: every sudo command reads the password from its standard input ('sudo -S'), and the password is
+        on no command line.
     """
     # The sudoers file does not exist ("1"), then usermod and visudo succeed.
     session = FakeSession([(0, "1\n", ""), (0, "", ""), (0, "", "")])
@@ -129,15 +135,32 @@ def test_sudo_password_is_passed_quoted():
     ext.enabled_no_password_sudo(sudo_username="auto", sudo_password=SECRET_PASSWORD)
 
     testbase.assert_equal(len(session.commands), 3)
-    for cmd in session.commands:
-        testbase.assert_equal(f"echo {SECRET_PASSWORD} |" in cmd, False, f"password interpolated unquoted: {cmd}")
-        testbase.assert_true(SECRET_PASSWORD in shlex.split(cmd), f"password not passed as one argument: {cmd}")
+    for cmd, stdin in zip(session.commands, session.stdins):
+        testbase.assert_true(cmd.startswith("sudo -S -p '' "), f"the command does not read the password with sudo -S: {cmd}")
+        testbase.assert_equal(SECRET_PASSWORD in cmd, False, f"password on the command line: {cmd}")
+        testbase.assert_equal(stdin, SECRET_PASSWORD + "\n")
+    return
+
+
+def test_sudo_password_stdin_uses_an_exec_session():
+    """
+        MYT-007: the commands with a password on stdin run on a non-interactive session without a PTY, where
+        each command has its own exec channel and standard input.
+    """
+    session = FakeSession([(0, "0\n", "")])
+    client = FakeClient(session)
+    ext = ConfigureExt(client)
+
+    ext.enabled_no_password_sudo(sudo_username="auto", sudo_password=SECRET_PASSWORD)
+
+    testbase.assert_equal(client.ssh.open_kwargs, [{"interactive": False, "pty_params": None}])
+    testbase.assert_equal(session.stdins, [SECRET_PASSWORD + "\n"])
     return
 
 
 def test_sudo_password_not_in_command_error():
     """
-        MYT-007: when usermod fails, the CommandError text reports the command with the password redacted.
+        MYT-007: when usermod fails, the CommandError reports the command, which has no password in it.
     """
     session = FakeSession([(0, "1\n", ""), (1, "", "usermod: failure")])
     client = FakeClient(session)
@@ -148,15 +171,16 @@ def test_sudo_password_not_in_command_error():
 
     testbase.assert_true(err is not None, "CommandError raised for the failing usermod")
     testbase.assert_equal(SECRET_PASSWORD in str(err), False)
-    testbase.assert_true(REDACTED_PASSWORD in str(err), "the reported command shows the redacted password")
+    testbase.assert_true("sudo -S -p '' usermod -aG sudo auto" in str(err), f"the failing command is reported: {err}")
     return
 
 
 def test_failed_sudoers_check_is_reported_without_the_password():
     """
-        MYT-007: the status of the sudoers check is checked before its output is parsed.
+        MYT-007: the status of the sudoers check is checked before its output is parsed, and the error has no
+        password in it.
     """
-    session = FakeSession([(1, "", "sudo: incorrect password")])
+    session = FakeSession([(1, "", "sudo: 1 incorrect password attempt")])
     client = FakeClient(session)
     ext = ConfigureExt(client)
 
@@ -165,6 +189,7 @@ def test_failed_sudoers_check_is_reported_without_the_password():
 
     testbase.assert_true(err is not None, "CommandError raised for the failing sudoers check")
     testbase.assert_equal(SECRET_PASSWORD in str(err), False)
+    testbase.assert_equal(SECRET_PASSWORD in repr(err), False)
     testbase.assert_equal(len(session.commands), 1)
     return
 
@@ -294,4 +319,36 @@ def test_unit_template_declares_the_runtime_directory():
         content = tf.read()
 
     testbase.assert_true("RuntimeDirectory=tasker" in content, "the unit template declares RuntimeDirectory=tasker")
+    return
+
+
+def test_sudoers_drop_in_name_is_usable_for_a_dotted_user():
+    """
+        MYT-864 (landscaping pattern): sudo skips drop-in files whose names contain '.', so the file for user
+        'first.last' is named with '_' while the rule inside keeps the real user name.
+    """
+    session = FakeSession([(0, "1\n", ""), (0, "", ""), (0, "", "")])
+    client = FakeClient(session)
+    ext = ConfigureExt(client)
+
+    ext.enabled_no_password_sudo(sudo_username="first.last", sudo_password=SECRET_PASSWORD)
+
+    joined = "\n".join(session.commands)
+    testbase.assert_true("/etc/sudoers.d/77-automation-first_last" in joined,
+                         f"drop-in is not named with '_': {joined}")
+    testbase.assert_equal("/etc/sudoers.d/77-automation-first.last" in joined, False,
+                          f"drop-in is named with the '.': {joined}")
+    return
+
+
+def test_deprecated_sudo_stdin_command_keeps_its_1_5_0_behaviour():
+    """
+        Compatibility: the deprecated create_sudo_stdin_command keeps its 1.5.0 signature and output (password
+        quoted in a pipe, or redacted for reporting); enabled_no_password_sudo no longer uses it.
+    """
+    cmd = create_sudo_stdin_command(SECRET_PASSWORD, "usermod -aG sudo auto")
+    testbase.assert_equal(cmd, f"printf '%s\\n' {shlex.quote(SECRET_PASSWORD)} | sudo -S usermod -aG sudo auto")
+
+    reported = create_sudo_stdin_command(SECRET_PASSWORD, "usermod -aG sudo auto", redact_password=True)
+    testbase.assert_equal(reported, f"printf '%s\\n' {shlex.quote(REDACTED_PASSWORD)} | sudo -S usermod -aG sudo auto")
     return

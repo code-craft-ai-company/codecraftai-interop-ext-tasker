@@ -1,7 +1,9 @@
 import http.client
 import json
 import logging
+import queue
 import tempfile
+import threading
 
 from datetime import datetime, timedelta
 import ccai.testbase as testbase
@@ -138,6 +140,89 @@ def test_has_completed_and_result_ready_checks() -> None:
     ready = session.has_completed_and_result_ready("tid")
 
     testbase.assert_equal(ready, True)
+    return
+
+
+def test_cancelled_tasking_is_completed_and_its_result_ready() -> None:
+    """
+        MYT-358: Cancelled is a terminal status, so a waiter sees the result of a cancelled tasking as ready
+        and can fetch it.
+    """
+    session = make_session()
+    result = TaskingResult("tid", "name", "parent", "worker")
+    result.mark_cancelled()
+    result.finalize()
+    session._taskings_table["tid"] = DummyTasking()
+    session._status_table["tid"] = ProgressCode.Cancelled
+    session._results_table["tid"] = result
+
+    testbase.assert_equal(session.has_completed_and_result_ready("tid"), True)
+
+    rebuilt = decode_tasking_result(session.get_tasking_result("tid"))
+    testbase.assert_equal(rebuilt.result_code, ResultCode.CANCELLED)
+    return
+
+
+def test_cancelled_tasking_is_not_cancelled_again() -> None:
+    """
+        MYT-358: a tasking that is already Cancelled is not shut down again by cancel_tasking.
+    """
+    session = make_session()
+    tasking = DummyTasking()
+    session._taskings_table["tid"] = tasking
+    session._status_table["tid"] = ProgressCode.Cancelled
+
+    session.cancel_tasking("tid")
+
+    testbase.assert_equal(tasking.shutdown_called, False)
+    return
+
+
+class QueueTaskingManager:
+    """
+        A tasking manager whose queue is a local queue.
+    """
+
+    def __init__(self) -> None:
+        self.shutdown_called = False
+
+    def Queue(self):
+        return queue.Queue()
+
+    def shutdown(self) -> None:
+        self.shutdown_called = True
+
+
+class ScriptedTasking:
+    """
+        A tasking whose execute() puts scripted progress items on the progress queue.
+    """
+
+    def __init__(self, items) -> None:
+        self._items = items
+
+    def execute(self, progress_queue, kwparams) -> None:
+        for item in self._items:
+            progress_queue.put_nowait(item)
+
+
+def test_dispatched_cancelled_result_sets_status_cancelled() -> None:
+    """
+        MYT-358: when a tasking finishes with a CANCELLED result, the session records the status Cancelled,
+        not Completed.
+    """
+    session = make_session()
+    progress = ProgressInfo("tid", ProgressType.NumericRange, "mod@Task", ProgressType.NumericRange, 0, 0, 0,
+                            ProgressCode.Cancelled, datetime.now(), {})
+    result = TaskingResult("tid", "mod@Task", "pid", "worker")
+    result.mark_cancelled()
+    result.finalize()
+
+    session._dispatch_task(threading.Event(), QueueTaskingManager(), ScriptedTasking([progress, result]),
+                           "Task", "tid", "tasking", "pid", "/dev/null", {}, TaskerAspects(inactivity_timeout=1))
+
+    testbase.assert_equal(session.get_tasking_status("tid"), ProgressCode.Cancelled.value)
+    testbase.assert_equal(session.has_completed_and_result_ready("tid"), True)
     return
 
 
