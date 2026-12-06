@@ -192,8 +192,15 @@ class TaskerServer(ThreadedServer):
 
     def start(self):
         """
-            Starts the server request accept thread.
+            Starts the server request accept thread.  The server is listening when this method returns, so a
+            client can connect right away.
         """
+
+        # Listen in the calling thread: a connection made right after 'start' returns is accepted, and a
+        # failure to listen is raised to the caller (MYT-736).
+        self._listen()
+        self._register()
+
         start_gate = threading.Event()
         start_gate.clear()
 
@@ -203,6 +210,7 @@ class TaskerServer(ThreadedServer):
             target=self._service_thread_entry,
             name="tasker",
             args=(start_gate,),
+            kwargs={"listening": True},
             daemon=True,
         )
         self._server_thread.start()
@@ -221,11 +229,18 @@ class TaskerServer(ThreadedServer):
 
         return
 
-    def _service_thread_entry(self, start_gate: Optional[threading.Event] = None):
+    def _service_thread_entry(self, start_gate: Optional[threading.Event] = None, listening: bool = False):
         """
             Internal thread entry point used to run the service.
+
+            :param start_gate: Set once the thread runs, when a thread is waiting for it to start.
+            :param listening: True when the caller already called '_listen' and '_register'.
         """
-        
+
+        if not listening:
+            self._listen()
+            self._register()
+
         # If we were passed a start_gate, it means a thread is waiting for
         # us to kick off.  Set the start_gate to indicate we are running in
         # a new thread
@@ -234,8 +249,6 @@ class TaskerServer(ThreadedServer):
 
         self.logger.info("Service thread starting ...")
 
-        self._listen()
-        self._register()
         try:
 
             while self.active:

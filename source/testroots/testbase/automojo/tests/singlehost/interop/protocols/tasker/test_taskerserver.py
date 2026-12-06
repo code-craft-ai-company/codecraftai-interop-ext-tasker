@@ -1,4 +1,7 @@
+import os
+import socket
 import tempfile
+import time
 import ccai.testbase as testbase
 
 from ccai.errors.exceptions import SemanticError
@@ -143,4 +146,36 @@ def test_default_hostname_resolves_to_loopback() -> None:
     testbase.assert_equal(resolve_tasker_bind_hostname(None, ipv6=True), "::1")
     testbase.assert_equal(resolve_tasker_bind_hostname(None, socket_path="/tmp/tasker.sock"), None)
     testbase.assert_equal(resolve_tasker_bind_hostname("0.0.0.0"), "0.0.0.0")
+    return
+
+
+def test_start_returns_only_when_listening() -> None:
+    """
+        MYT-736: start() returns only once the server listens, so a connection made right after start() is
+        not refused.  The window is widened by delaying _listen.
+    """
+    tmpdir = tempfile.mkdtemp()
+    svr = TaskerServer(hostname="127.0.0.1", port=0, logging_directory=os.path.join(tmpdir, "logs"))
+
+    original_listen = svr._listen
+
+    def delayed_listen():
+        time.sleep(0.5)
+        original_listen()
+        return
+
+    svr._listen = delayed_listen
+    svr.start()
+    try:
+        ipaddr, port = svr.get_service_endpoint()
+        refused = False
+        try:
+            sock = socket.create_connection((ipaddr, port), timeout=2)
+            sock.close()
+        except ConnectionRefusedError:
+            refused = True
+    finally:
+        svr.close()
+
+    testbase.assert_equal(refused, False, "connection refused right after start() returned")
     return

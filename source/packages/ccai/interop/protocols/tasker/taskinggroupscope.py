@@ -155,21 +155,33 @@ class TaskingGroupScope:
     def __exit__(self, ex_type, ex_inst, ex_tb) -> bool:
         """Context manager exit handler.
 
+        A failure to cancel the taskings while an exception is propagating is logged, so it does not replace
+        the original exception, and the nodes are always checked back in.
+
         :returns: ``False`` to allow exceptions to propagate.
         """
-        if ex_inst is not None:
-            err_msg = format_exception(ex_inst)
-            logger.error(err_msg)
+        try:
+            if ex_inst is not None:
+                err_msg = format_exception(ex_inst)
+                logger.error(err_msg)
 
-            self.cancel_tasks()
+                try:
+                    self.cancel_tasks()
+                except Exception as cancel_err:
+                    # The exception already propagating is the cause, the cancel failure is a consequence of
+                    # it; log the cancel failure and let the original exception propagate (MYT-738).
+                    cancel_msg = format_exception(cancel_err)
+                    logger.error(cancel_msg)
 
-            # We don't want to handle exceptions here; if any AssertionError types come through,
-            # they are likely due to a consolidated check, and they should be allowed to propagate.
+                # We don't want to handle exceptions here; if any AssertionError types come through,
+                # they are likely due to a consolidated check, and they should be allowed to propagate.
 
-        if self._progress_reported:
-            self._clear_summary_progress()
+            if self._progress_reported:
+                self._clear_summary_progress()
 
-        self.finalize()
+        finally:
+            self.finalize()
+
         return False
 
     def initialize(self):
@@ -218,15 +230,19 @@ class TaskingGroupScope:
             Execute a tasking across multiple nodes.
 
             :param tasking: The tasking identity or class to execute.
-            :param ncount: Number of instances to execute.
+            :param ncount: Number of instances to execute on each node.
             :param aspects: Execution aspects for the task.
             :param kwargs: Additional keyword arguments for the task.
 
-            :returns: A list of :class:`TaskingResultPromise` objects.
+            :returns: A list of :class:`TaskingResultPromise` objects, ``ncount`` for each node.
+
+            :raises SemanticError: When ``ncount`` is less than 1 or the group was already started.
         """
 
         if aspects is None:
             aspects = self._aspects
+
+        self._verify_ncount(ncount)
 
         if self._state != TaskingGroupState.NotStarted:
             errmsg = f"The tasking group '{self._name}' has already been started."
@@ -234,14 +250,17 @@ class TaskingGroupScope:
 
         parent_id = self._tgroup.inst_id
 
-        new_promises = self._controller.execute_tasking_on_node_list(
-            self._tnodes,
-            tasking=tasking,
-            ncount=ncount,
-            parent_id=parent_id,
-            aspects=aspects,
-            **kwargs,
-        )
+        new_promises = []
+        for _ in range(ncount):
+            promises = self._controller.execute_tasking_on_node_list(
+                self._tnodes,
+                tasking=tasking,
+                parent_id=parent_id,
+                aspects=aspects,
+                **kwargs,
+            )
+            new_promises.extend(promises)
+
         self._promises.extend(new_promises)
 
         return new_promises
@@ -254,21 +273,26 @@ class TaskingGroupScope:
         ncount: int = 1,
         aspects: Optional[TaskerAspects] = None,
         **kwargs,
-    ) -> List[TaskingResultPromise]:
+    ) -> Union[TaskingResultPromise, List[TaskingResultPromise]]:
         """
             Execute a tasking on a single node.
 
             :param node: Node where the tasking will run.
             :param tasking: The tasking identity or class to execute.
-            :param ncount: Number of instances to execute.
+            :param ncount: Number of instances to execute on the node.
             :param aspects: Execution aspects for the task.
             :param kwargs: Additional keyword arguments for the task.
 
-            :returns: A :class:`TaskingResultPromise` object.
+            :returns: A :class:`TaskingResultPromise` object when ``ncount`` is 1 (the default), otherwise a
+                      list of ``ncount`` :class:`TaskingResultPromise` objects.
+
+            :raises SemanticError: When ``ncount`` is less than 1 or the group was already started.
         """
 
         if aspects is None:
             aspects = self._aspects
+
+        self._verify_ncount(ncount)
 
         if self._state != TaskingGroupState.NotStarted:
             errmsg = f"The tasking group '{self._name}' has already been started."
@@ -276,32 +300,41 @@ class TaskingGroupScope:
 
         parent_id = self._tgroup.inst_id
 
-        promise = self._controller.execute_tasking_on_node(
-            node,
-            tasking=tasking,
-            ncount=ncount,
-            parent_id=parent_id,
-            aspects=aspects,
-            **kwargs,
-        )
-        self._promises.append(promise)
+        new_promises = []
+        for _ in range(ncount):
+            promise = self._controller.execute_tasking_on_node(
+                node,
+                tasking=tasking,
+                parent_id=parent_id,
+                aspects=aspects,
+                **kwargs,
+            )
+            new_promises.append(promise)
 
-        return promise
+        self._promises.extend(new_promises)
+
+        rtnval = new_promises
+        if ncount == 1:
+            rtnval = new_promises[0]
+
+        return rtnval
 
     def finalize(self, sync: bool = True):
         """
-            Finalize the task group and optionally synchronize.
+            Finalize the task group and optionally synchronize.  The nodes are checked back in even when the
+            synchronization or the recording fails.
         """
 
         adapter = self.adapter
 
-        if sync:
-            self.synchronize()
+        try:
+            if sync:
+                self.synchronize()
 
-        self._tgroup.finalize()
-        self._recorder.record(self._tgroup)
-
-        adapter.checkin_tasker_nodes(self._tnodes)
+            self._tgroup.finalize()
+            self._recorder.record(self._tgroup)
+        finally:
+            adapter.checkin_tasker_nodes(self._tnodes)
 
         return
 
@@ -413,4 +446,17 @@ class TaskingGroupScope:
             for res in self._results:
                 self._recorder.record(res)
 
+        return
+
+    def _verify_ncount(self, ncount: int):
+        """
+            Checks the number of tasking instances requested per node.
+
+            :param ncount: The number of instances requested.
+
+            :raises SemanticError: When ``ncount`` is not an integer of at least 1.
+        """
+        if not isinstance(ncount, int) or ncount < 1:
+            errmsg = f"The 'ncount' parameter must be an integer of at least 1, ncount={ncount!r}."
+            raise SemanticError(errmsg)
         return

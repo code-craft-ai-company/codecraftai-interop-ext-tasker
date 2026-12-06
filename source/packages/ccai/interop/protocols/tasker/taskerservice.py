@@ -16,15 +16,16 @@ __credits__ = []
 
 from typing import Dict, Optional
 
+import json
 import logging
 from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
 import os
-import pickle
 import tempfile
 import threading
 import traceback
 
 from collections import OrderedDict
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 
 import rpyc
@@ -37,6 +38,12 @@ from ccai.xmodules.xzipfile import create_archive_of_folder
 from ccai.xmodules.fspath import expand_path
 
 from ccai.interop.protocols.tasker.taskeraspects import TaskerAspects, DEFAULT_TASKER_ASPECTS
+from ccai.interop.protocols.tasker.taskerprotocol import (
+    TASKER_PROTOCOL_VERSION,
+    decode_json_value,
+    encode_json_value,
+    verify_tasker_protocol_version,
+)
 from ccai.interop.protocols.tasker.taskersession import TaskerSession
 
 class TaskerService(rpyc.Service):
@@ -132,7 +139,7 @@ class TaskerService(rpyc.Service):
 
             this_type.logger.info("Method 'exposed_cancel_tasking' was called.")
 
-            session = self._locked_get_session(session_id)
+            session = self._locked_get_active_session(session_id)
             
             this_type.service_lock.release()
             try:
@@ -145,17 +152,18 @@ class TaskerService(rpyc.Service):
 
         return
 
-    def exposed_call_tasking_method(self, *, session_id: str, tasking_id: str, method_name: str, pkl_args: bytes, pkl_kwargs: bytes) -> bytes:
+    def exposed_call_tasking_method(self, *, session_id: str, tasking_id: str, method_name: str, args_json: str,
+                                    kwargs_json: str) -> str:
         """
             Invoke a method on a running tasking instance.
             
             :param session_id: Session requesting the call.
             :param tasking_id: Task identifier.
             :param method_name: Method to invoke on the tasking.
-            :param pkl_args: Pickled positional arguments.
-            :param pkl_kwargs: Pickled keyword arguments.
+            :param args_json: JSON list of the positional arguments.
+            :param kwargs_json: JSON object of the keyword arguments.
             
-            :returns: Pickled return value from the method call.
+            :returns: The JSON encoded return value from the method call.
         """
 
         tasking = None
@@ -167,7 +175,7 @@ class TaskerService(rpyc.Service):
 
             this_type.logger.info("Method 'exposed_call_tasking_method' was called.")
 
-            session = self._locked_get_session(session_id)
+            session = self._locked_get_active_session(session_id)
             
             this_type.service_lock.release()
             try:
@@ -181,8 +189,8 @@ class TaskerService(rpyc.Service):
         this_type.logger.info("Tasking found.")
 
         # If we didn't find the tasking, an exception should have been raised
-        args = pickle.loads(pkl_args)
-        kwargs = pickle.loads(pkl_kwargs)
+        args = decode_json_value(str(args_json))
+        kwargs = decode_json_value(str(kwargs_json))
 
         # We are getting this method off of an instance of a tasking so it should already be bound to 'self'
         method_to_call = getattr(tasking, method_name)
@@ -192,9 +200,9 @@ class TaskerService(rpyc.Service):
 
         this_type.logger.info(f"Tasking method returned={rtnval}")
 
-        pkl_rtnval = pickle.dumps(rtnval)
+        rtnval_json = encode_json_value(rtnval, context=f"return value of tasking method '{method_name}'")
 
-        return pkl_rtnval
+        return rtnval_json
 
     def exposed_dispose_tasking(self, *, session_id: str, tasking_id: str):
         """
@@ -211,7 +219,7 @@ class TaskerService(rpyc.Service):
 
             this_type.logger.info("Method 'exposed_dispose_tasking' was called.")
 
-            session = self._locked_get_session(session_id)
+            session = self._locked_get_active_session(session_id)
             
             this_type.service_lock.release()
             try:
@@ -234,7 +242,7 @@ class TaskerService(rpyc.Service):
             :param module_name: Module containing the tasking class.
             :param tasking_name: Name of the tasking class.
             :param parent_id: Optional parent tasking identifier.
-            :param aspects: Pickled aspects controlling execution.
+            :param aspects: JSON encoded aspects controlling execution.
             :param kwargs: Additional arguments passed to the tasking.
             
             :returns: Dictionary representation of a :class:`TaskingRef`.
@@ -247,11 +255,11 @@ class TaskerService(rpyc.Service):
 
             this_type.logger.info("Method 'exposed_execute_tasking' was called.")
 
-            session = self._locked_get_session(session_id)
+            session = self._locked_get_active_session(session_id)
             
             this_type.service_lock.release()
             try:
-                aspects = TaskerAspects.from_dict(pickle.loads(aspects))
+                aspects = self._decode_aspects(aspects)
 
                 taskref = session.execute_tasking(module_name=module_name, tasking_name=tasking_name, parent_id=parent_id,
                                         aspects=aspects, **kwargs)
@@ -322,14 +330,24 @@ class TaskerService(rpyc.Service):
         return exists
 
 
-    def exposed_get_tasking_events(self, *, session_id: str, tasking_id: str) -> TaskingResult:
+    def exposed_get_protocol_version(self) -> int:
+        """
+            Returns the tasker protocol version spoken by this service, so a controller can detect a node that
+            runs an incompatible release before it opens a session.
+
+            :returns: The tasker protocol version.
+        """
+        return TASKER_PROTOCOL_VERSION
+
+
+    def exposed_get_tasking_events(self, *, session_id: str, tasking_id: str) -> str:
         """
             Retrieve progress events generated by a tasking.
             
             :param session_id: Identifier of the session that owns the tasking.
             :param tasking_id: Identifier of the tasking whose events are requested.
             
-            :returns: Serialized events string from the tasking session.
+            :returns: JSON document of the events from the tasking session.
         """
 
         this_type = type(self)
@@ -341,7 +359,7 @@ class TaskerService(rpyc.Service):
 
             this_type.logger.info("Method 'exposed_get_tasking_events' was called.")
 
-            session = self._locked_get_session(session_id)
+            session = self._locked_get_active_session(session_id)
             
             this_type.service_lock.release()
             try:
@@ -360,14 +378,14 @@ class TaskerService(rpyc.Service):
         return events_str
 
 
-    def exposed_get_tasking_progress(self, *, session_id: str, tasking_id: str) -> TaskingResult:
+    def exposed_get_tasking_progress(self, *, session_id: str, tasking_id: str) -> Optional[str]:
         """
             Obtain progress information for a tasking.
             
             :param session_id: Identifier of the tasking session.
             :param tasking_id: Identifier of the tasking.
             
-            :returns: Serialized progress string from the tasking session.
+            :returns: JSON document of the progress from the tasking session or ``None``.
         """
 
         this_type = type(self)
@@ -379,7 +397,7 @@ class TaskerService(rpyc.Service):
 
             this_type.logger.info("Method 'exposed_get_tasking_progress' was called.")
 
-            session = self._locked_get_session(session_id)
+            session = self._locked_get_active_session(session_id)
             
             this_type.service_lock.release()
             try:
@@ -398,14 +416,14 @@ class TaskerService(rpyc.Service):
         return progress_str
 
 
-    def exposed_get_tasking_result(self, *, session_id: str, tasking_id: str) -> TaskingResult:
+    def exposed_get_tasking_result(self, *, session_id: str, tasking_id: str) -> str:
         """
             Retrieve the final result for a completed tasking.
             
             :param session_id: Identifier of the tasking session.
             :param tasking_id: Identifier of the tasking.
             
-            :returns: Serialized :class:`TaskingResult` string.
+            :returns: JSON document of the :class:`TaskingResult`.
         """
 
         this_type = type(self)
@@ -417,7 +435,7 @@ class TaskerService(rpyc.Service):
 
             this_type.logger.info("Method 'exposed_get_tasking_result' was called.")
 
-            session = self._locked_get_session(session_id)
+            session = self._locked_get_active_session(session_id)
             
             this_type.service_lock.release()
             try:
@@ -454,7 +472,7 @@ class TaskerService(rpyc.Service):
 
             this_type.logger.info("Method 'exposed_get_tasking_status' was called.")
 
-            session = self._locked_get_session(session_id)
+            session = self._locked_get_active_session(session_id)
             
             this_type.service_lock.release()
             try:
@@ -491,7 +509,7 @@ class TaskerService(rpyc.Service):
 
             this_type.logger.info("Method 'exposed_has_completed_and_result_ready' was called.")
 
-            session = self._locked_get_session(session_id)
+            session = self._locked_get_active_session(session_id)
             
             this_type.service_lock.release()
             try:
@@ -596,7 +614,8 @@ class TaskerService(rpyc.Service):
     def exposed_session_open(self, *, worker: str, wref: str, output_directory: Optional[str] = None,
                              log_level: Optional[int] = logging.DEBUG, notify_url: Optional[str] = None,
                              notify_headers: Optional[Dict[str, str]] = None,
-                             aspects: Optional[TaskerAspects] = DEFAULT_TASKER_ASPECTS) -> str:
+                             aspects: Optional[TaskerAspects] = DEFAULT_TASKER_ASPECTS,
+                             protocol_version: Optional[int] = None) -> str:
 
         """
             Open a new tasking session for a client connection.
@@ -607,9 +626,13 @@ class TaskerService(rpyc.Service):
             :param log_level: Logging level for the session.
             :param notify_url: Optional notification callback URL.
             :param notify_headers: Optional headers for notifications.
-            :param aspects: Default aspects for task execution.
-            
+            :param aspects: Default aspects for task execution, JSON encoded when sent by a :class:`TaskerNode`.
+                            Their ``session_idle_timeout`` is the idle time after which the session expires.
+            :param protocol_version: The tasker protocol version spoken by the controller.
+
             :returns: The newly created session identifier.
+
+            :raises TaskerProtocolVersionError: When the controller speaks a different protocol version.
         """
 
         this_type = type(self)
@@ -624,6 +647,14 @@ class TaskerService(rpyc.Service):
                 output_directory = this_type.logging_directory
 
             this_type.logger.info("Method 'exposed_open_session' was called.")
+
+            verify_tasker_protocol_version(protocol_version, remote_role="tasker controller",
+                                           endpoint=f"worker={worker!r}")
+
+            aspects = self._decode_aspects(aspects)
+
+            # Free the sessions of controllers that stopped calling without closing their session (MYT-355).
+            self._locked_expire_idle_sessions()
 
             if len(this_type.active_sessions) >= this_type.max_sessions:
                 errmsg = "Cannot open session. The maximum number of sessions has been reached."
@@ -749,6 +780,58 @@ class TaskerService(rpyc.Service):
             pass
 
         return
+
+    def _decode_aspects(self, aspects) -> Optional[TaskerAspects]:
+        """
+            Rebuilds the aspects sent by a controller as a JSON document.  Aspects objects passed in process are
+            returned as they are.
+
+            :param aspects: The JSON document, an aspects object or ``None``.
+
+            :returns: The :class:`TaskerAspects` or ``None``.
+        """
+
+        rtnval = aspects
+        if isinstance(aspects, str):
+            rtnval = TaskerAspects.from_dict(json.loads(aspects))
+
+        return rtnval
+
+    def _locked_expire_idle_sessions(self):
+        """
+            Shuts down and removes the sessions whose idle time exceeds their ``session_idle_timeout``.  Must be
+            called while holding the service lock.
+        """
+
+        this_type = type(self)
+
+        now = datetime.now()
+
+        expired = []
+        for session_id, session in this_type.active_sessions.items():
+            if session.is_idle_expired(now):
+                expired.append((session_id, session))
+
+        for session_id, session in expired:
+            del this_type.active_sessions[session_id]
+
+            idle_seconds = (now - session.last_activity).total_seconds()
+            this_type.logger.warning(f"Expiring tasker session '{session_id}', it was idle for {idle_seconds:.0f} seconds.")
+
+            session.shutdown()
+
+        return
+
+    def _locked_get_active_session(self, session_id: str) -> TaskerSession:
+        """
+            Retrieve a session object while holding the service lock and record the call as activity on the
+            session, so it does not expire while its controller keeps calling.
+        """
+
+        rtnval = self._locked_get_session(session_id)
+        rtnval.mark_activity()
+
+        return rtnval
 
     def _locked_get_session(self, session_id: str) -> TaskerSession:
         """

@@ -11,14 +11,17 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 import os
+import posixpath
+import re
+import shlex
 import shutil
 import tempfile
 import weakref
 
-from ccai.errors.exceptions import CommandError
+from ccai.errors.exceptions import CommandError, ConfigurationError, SemanticError
 
 from ccai.credentials.sshcredential import SshCredential
 from ccai.xmodules.xformatting import format_command_result
@@ -27,6 +30,7 @@ from ccai.landscaping.clients.clientsourcepackager import ClientSourcePackager
 from ccai.interop.protocols.ssh.sshsession import SshSession
 
 import ccai.interop.protocols.tasker.taskerservice as tasker_service
+from ccai.interop.protocols.tasker.taskerprotocol import TaskerTlsMaterial
 
 if TYPE_CHECKING:
     from ccai.landscaping.clients.taskers.linux.linuxtaskerclient import LinuxTaskerClient
@@ -39,6 +43,40 @@ DIR_TASKER_SERVICE = os.path.dirname(tasker_service.__file__)
 FILE_TASKER_SERVICE_BIN = os.path.join(DIR_TASKER_SERVICE, "linux", "taskerservice")
 
 FILE_TASKER_SERVICE_SVC_TEMPLATE = os.path.join(DIR_TASKER_SERVICE, "linux", "tasker-service.template")
+
+DIR_TASKER_OPT = "/opt/tasker"
+
+# The names the operator-supplied mutual-TLS files of a tasker node are deployed under in DIR_TASKER_OPT.
+FILENAME_TASKER_TLS_CERT = "tasker-tls-cert.pem"
+FILENAME_TASKER_TLS_KEY = "tasker-tls-key.pem"
+FILENAME_TASKER_TLS_CA = "tasker-tls-ca.pem"
+
+TASKER_TLS_CONFIG_KEYS = ("TlsCertFile", "TlsKeyFile", "TlsCaCerts")
+
+# Replaces a password in a command line that is reported in an error or a log.
+REDACTED_PASSWORD = "***"
+
+# The user names accepted for the sudoers entry written by 'enabled_no_password_sudo'.
+REGEX_SUDO_USERNAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*[$]?$")
+
+
+def create_sudo_stdin_command(sudo_password: str, command: str, *, redact_password: bool = False) -> str:
+    """
+        Builds a command line that runs ``command`` with ``sudo -S``, feeding the password to sudo through a
+        pipe.  The password is quoted so the remote shell passes it as one literal argument.
+
+        :param sudo_password: The sudo password.
+        :param command: The command line to run with sudo; its arguments must already be quoted.
+        :param redact_password: Build the command with the password replaced by ``***``, for reporting.
+
+        :returns: The command line.
+    """
+
+    password = REDACTED_PASSWORD if redact_password else sudo_password
+
+    cmdline = f"printf '%s\\n' {shlex.quote(password)} | sudo -S {command}"
+
+    return cmdline
 
 
 class ConfigureExt:
@@ -70,18 +108,72 @@ class ConfigureExt:
 
 
     def configure_tasker_service(self, remote_source_root: str, sudo_username: Optional[str] = None, sudo_password: Optional[str] = None,
-                                 config: Optional[Dict[str, Dict[str, str]]] = None, basis_session: Optional[SshSession] = None):
+                                 config: Optional[Dict[str, Dict[str, str]]] = None, basis_session: Optional[SshSession] = None,
+                                 *, tls_credential: Optional[Any] = None, tls_certfile: Optional[str] = None,
+                                 tls_keyfile: Optional[str] = None, tls_ca_certs: Optional[str] = None):
         """
             Installs and configures the tasker service on the remote client.
+
+            The tasker daemon only serves mutual TLS.  Pass the node's operator-supplied certificate, private key
+            and the CA bundle that signed the controller's client certificate, either as a landscape credential
+            entry (``tls_credential`` with ``certfile``, ``keyfile`` and ``ca_certs``) or as the local file paths
+            ``tls_certfile``, ``tls_keyfile`` and ``tls_ca_certs``.  The files are deployed to /opt/tasker and the
+            'TlsCertFile', 'TlsKeyFile' and 'TlsCaCerts' settings are written to tasker.conf.  No certificate or
+            CA is created.  Without TLS material, ``config`` must already carry the three settings.
 
             :param remote_source_root: Path on the remote host where the source is deployed.
             :param sudo_username: Optional sudo user name to run commands as.
             :param sudo_password: Optional sudo user password.
             :param config: Optional dictionary of configuration values to write.
             :param basis_session: Optional existing session to use for operations.
+            :param tls_credential: Credential entry with the node's mutual-TLS material.
+            :param tls_certfile: Local path of the node's PEM certificate.
+            :param tls_keyfile: Local path of the node's PEM private key.
+            :param tls_ca_certs: Local path of the PEM CA bundle used to verify the controller's certificate.
+
+            :raises ConfigurationError: When no complete TLS material is given and ``config`` does not carry the
+                                        TLS settings, or a TLS file does not exist.
         """
 
         client = self.client
+
+        if tls_credential is not None:
+            tls_material = TaskerTlsMaterial.from_credential(tls_credential)
+        else:
+            tls_material = TaskerTlsMaterial.create(certfile=tls_certfile, keyfile=tls_keyfile, ca_certs=tls_ca_certs,
+                                                    source="configure_tasker_service")
+
+        optfolder_files = None
+        if tls_material is not None:
+            optfolder_files = {}
+
+            config = {sec_name: dict(sec_info) for sec_name, sec_info in (config or {}).items()}
+            default_sect = config.setdefault("DEFAULT", {})
+
+            for local_file, dest_name, cfg_key in [(tls_material.certfile, FILENAME_TASKER_TLS_CERT, "TlsCertFile"),
+                                                   (tls_material.keyfile, FILENAME_TASKER_TLS_KEY, "TlsKeyFile"),
+                                                   (tls_material.ca_certs, FILENAME_TASKER_TLS_CA, "TlsCaCerts")]:
+                if not os.path.isfile(local_file):
+                    errmsg = f"The tasker TLS file for '{cfg_key}' does not exist. file={local_file}"
+                    raise ConfigurationError(errmsg)
+
+                optfolder_files[local_file] = dest_name
+                default_sect[cfg_key] = posixpath.join(DIR_TASKER_OPT, dest_name)
+        else:
+            default_sect = {}
+            if config is not None and "DEFAULT" in config:
+                default_sect = config["DEFAULT"]
+
+            missing_keys = [key for key in TASKER_TLS_CONFIG_KEYS if key not in default_sect]
+            if len(missing_keys) > 0:
+                errmsg_lines = [
+                    "The tasker daemon only starts with mutual-TLS client authentication configured.",
+                    "Pass the node's operator-supplied TLS material ('tls_credential', or 'tls_certfile', 'tls_keyfile'",
+                    f"and 'tls_ca_certs'), or the {list(TASKER_TLS_CONFIG_KEYS)} settings in the 'DEFAULT' section of 'config'.",
+                    f"MISSING: {missing_keys}",
+                ]
+                errmsg = os.linesep.join(errmsg_lines)
+                raise ConfigurationError(errmsg)
 
         if sudo_username is None:
             sshcred: SshCredential = client.get_credentials_by_category("ssh")[0]
@@ -101,8 +193,8 @@ class ConfigureExt:
             if remote_source_root.startswith("~"):
                 remote_source_root = remote_source_root.replace("~", remote_home)
 
-            tasker_server_bin_rmt = os.path.join(remote_source_root, ".venv/bin/taskerservice")
-            tasker_server_packages_rmt = os.path.join(remote_source_root, "source", "packages")
+            tasker_server_bin_rmt = posixpath.join(remote_source_root, ".venv/bin/taskerservice")
+            tasker_server_packages_rmt = posixpath.join(remote_source_root, "source", "packages")
 
             session.file_push(FILE_TASKER_SERVICE_BIN, tasker_server_bin_rmt)
 
@@ -146,28 +238,25 @@ class ConfigureExt:
 
                 config_content = os.linesep.join(config_content_lines)
 
-            tasker_server_cfg_local = tempfile.mktemp()
-            runtime_config_file = None
-            runtime_config_dir = None
+            # The unit and the runtime configuration are staged in a private directory (MYT-270).
+            local_staging_dir = tempfile.mkdtemp(prefix="tasker-service-")
             try:
+                tasker_server_cfg_local = os.path.join(local_staging_dir, "tasker.service")
                 with open(tasker_server_cfg_local, 'w+') as tscf:
                     tscf.write(tasker_server_cfg_content)
 
+                runtime_config_file = None
                 if config_content is not None:
-                    runtime_config_dir = tempfile.mkdtemp()
-                    runtime_config_file = os.path.join(runtime_config_dir, "tasker.conf")
+                    runtime_config_file = os.path.join(local_staging_dir, "tasker.conf")
 
                     with open(runtime_config_file, 'w+') as ccf:
                         ccf.write(config_content)
 
-
                 self.install_systemd_service("tasker", sudo_username, tasker_server_cfg_local, pidfolder=f"/var/run/tasker",
-                                             optfolder="/opt/tasker", runtime_config_file=runtime_config_file, basis_session=session)
+                                             optfolder=DIR_TASKER_OPT, runtime_config_file=runtime_config_file,
+                                             basis_session=session, optfolder_files=optfolder_files)
             finally:
-                os.remove(tasker_server_cfg_local)
-
-                if runtime_config_dir is not None:
-                    shutil.rmtree(runtime_config_dir, ignore_errors=True)
+                shutil.rmtree(local_staging_dir, ignore_errors=True)
 
         return
 
@@ -223,9 +312,15 @@ class ConfigureExt:
         """
             Enables passwordless sudo for a given user on the remote machine.
 
+            The password is passed to ``sudo -S`` quoted, and the commands reported in errors have the password
+            replaced by ``***``.
+
             :param sudo_username: User name that should be granted sudo access.
-            :param sudo_password: Password for the sudo user.
+            :param sudo_password: Password for the sudo user, required when ``sudo_username`` is given.
             :param basis_session: Optional session to base operations on.
+
+            :raises SemanticError: When ``sudo_username`` is given without ``sudo_password``.
+            :raises ConfigurationError: When the SSH credential has no password or the user name is not valid.
         """
         
         client = self.client
@@ -236,27 +331,55 @@ class ConfigureExt:
             sudo_username = sshcred.username
             sudo_password = sshcred.password
 
+            if sudo_password is None:
+                errmsg = (f"The SSH credential for user '{sudo_username}' has no password, enabling passwordless sudo "
+                          "requires the user's sudo password.")
+                raise ConfigurationError(errmsg)
+
+        elif sudo_password is None:
+            errmsg = "The 'sudo_password' parameter is required when 'sudo_username' is given."
+            raise SemanticError(errmsg)
+
+        if REGEX_SUDO_USERNAME.match(sudo_username) is None:
+            errmsg = f"The sudo user name {sudo_username!r} is not a valid user name for a sudoers entry."
+            raise ConfigurationError(errmsg)
+
         fill_dict = {"username": sudo_username}
         user_cfg_file = TEMPLATE_FILE_SUDO_CONFIG.format(**fill_dict)
+        quoted_cfg_file = shlex.quote(user_cfg_file)
 
         with client.ssh.open_session(basis_session=basis_session) as session:
 
-            sudo_file_exists_cmd = f"echo {sudo_password} | sudo -S bash -c \"[[ -f {user_cfg_file} ]] && echo 0 || echo 1\""
+            file_exists_script = f"[[ -f {quoted_cfg_file} ]] && echo 0 || echo 1"
+            sudo_file_exists_args = f"bash -c {shlex.quote(file_exists_script)}"
+            sudo_file_exists_cmd = create_sudo_stdin_command(sudo_password, sudo_file_exists_args)
             status, stdout, stderr = session.run_cmd(sudo_file_exists_cmd)
-            if int(stdout.strip()) == 1:
+            if status != 0 or stdout.strip() not in ["0", "1"]:
+                report_cmd = create_sudo_stdin_command(sudo_password, sudo_file_exists_args, redact_password=True)
+                errmsg = format_command_result(f"Error while checking for the sudo config of user `{sudo_username}`.",
+                                               report_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
+                raise CommandError(errmsg, status, stdout, stderr)
 
-                sudo_grp_cmd = f"echo '{sudo_password}' | sudo -S usermod -aG sudo {sudo_username}"
+            if stdout.strip() == "1":
+
+                sudo_grp_args = f"usermod -aG sudo {shlex.quote(sudo_username)}"
+                sudo_grp_cmd = create_sudo_stdin_command(sudo_password, sudo_grp_args)
                 status, stdout, stderr = session.run_cmd(sudo_grp_cmd)
                 if status != 0:
+                    report_cmd = create_sudo_stdin_command(sudo_password, sudo_grp_args, redact_password=True)
                     errmsg = format_command_result(f"Error while attempting to add `{sudo_username}` to the 'sudo' user group.",
-                                                sudo_grp_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
+                                                report_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
                     raise CommandError(errmsg, status, stdout, stderr)
 
-                sudo_user_cfg_cmd =  f"echo '{sudo_password}' | sudo -S bash -c \"echo '{sudo_username} ALL=(ALL) NOPASSWD: ALL' | EDITOR='tee -a' visudo -f {user_cfg_file}\""
+                sudoers_line = f"{sudo_username} ALL=(ALL) NOPASSWD: ALL"
+                sudo_user_cfg_script = f"echo {shlex.quote(sudoers_line)} | EDITOR='tee -a' visudo -f {quoted_cfg_file}"
+                sudo_user_cfg_args = f"bash -c {shlex.quote(sudo_user_cfg_script)}"
+                sudo_user_cfg_cmd = create_sudo_stdin_command(sudo_password, sudo_user_cfg_args)
                 status, stdout, stderr = session.run_cmd(sudo_user_cfg_cmd)
                 if status != 0:
+                    report_cmd = create_sudo_stdin_command(sudo_password, sudo_user_cfg_args, redact_password=True)
                     errmsg = format_command_result(f"Error while installing sudo config for user `{sudo_username}`.",
-                                                sudo_user_cfg_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
+                                                report_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
                     raise CommandError(errmsg, status, stdout, stderr)
         
         return
@@ -302,7 +425,8 @@ class ConfigureExt:
 
 
     def install_systemd_service(self, svcname: str, svcuser: str, source_svc_config_file: str, pidfolder: Optional[str] =  None,
-                                optfolder: Optional[str] =  None, runtime_config_file: Optional[str] = None, basis_session: Optional[SshSession] = None):
+                                optfolder: Optional[str] =  None, runtime_config_file: Optional[str] = None, basis_session: Optional[SshSession] = None,
+                                optfolder_files: Optional[Dict[str, str]] = None):
         """
             Installs and enables a systemd service on the remote machine.
 
@@ -313,12 +437,13 @@ class ConfigureExt:
             :param optfolder: Optional opt directory path.
             :param runtime_config_file: Optional runtime configuration file to deploy.
             :param basis_session: Optional session to base operations on.
+            :param optfolder_files: Optional map of local file paths to file names, deployed to ``optfolder`` and
+                                    made readable by their owner only (for example TLS key material).
         """
 
         client = self.client
 
         final_dest_svc_config_file = f"/etc/systemd/system/{svcname}.service"
-        tmp_dest_svc_config_file = f"/tmp/{svcname}.service"
 
         with client.ssh.open_session(basis_session=basis_session) as session:
 
@@ -340,9 +465,22 @@ class ConfigureExt:
                 if runtime_config_file is not None:
 
                     dest_base_name = os.path.basename(runtime_config_file)
-                    dest_runtime_config_file = os.path.join(optfolder, dest_base_name)
+                    dest_runtime_config_file = posixpath.join(optfolder, dest_base_name)
 
                     session.file_push(runtime_config_file, dest_runtime_config_file)
+
+                if optfolder_files is not None:
+                    for local_file, dest_name in optfolder_files.items():
+                        dest_file = posixpath.join(optfolder, dest_name)
+
+                        session.file_push(local_file, dest_file)
+
+                        chmod_cmd = f"chmod 600 {shlex.quote(dest_file)}"
+                        status, stdout, stderr = session.run_cmd(chmod_cmd)
+                        if status != 0:
+                            errmsg = format_command_result(f"Error while attempting to restrict the permissions of `{dest_file}`.",
+                                                        chmod_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
+                            raise CommandError(errmsg, status, stdout, stderr)
 
             if pidfolder is not None:
                 mkdir_cmd = f"sudo mkdir -p {pidfolder}"
@@ -369,28 +507,30 @@ class ConfigureExt:
                                             rm_svc_cfg_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
                 raise CommandError(errmsg, status, stdout, stderr)
 
-            session.file_push(source_svc_config_file, tmp_dest_svc_config_file)
-
-            enable_svc_cmd = f"sudo cp -f {tmp_dest_svc_config_file} {final_dest_svc_config_file}"
-            status, stdout, stderr = session.run_cmd(enable_svc_cmd)
-            if status != 0:
-                errmsg = format_command_result(f"Error while attempting to install `{svcname}` service config file.",
-                                            enable_svc_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
+            # Stage the unit in a private directory created by 'mktemp -d', not at a fixed path in the shared
+            # /tmp, and install it owned by root with mode 644 in one step (MYT-295).
+            mktemp_cmd = "mktemp -d"
+            status, stdout, stderr = session.run_cmd(mktemp_cmd)
+            staging_dir = stdout.strip()
+            if status != 0 or not staging_dir.startswith("/"):
+                errmsg = format_command_result(f"Error while attempting to create a staging folder for the `{svcname}` service config file.",
+                                            mktemp_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
                 raise CommandError(errmsg, status, stdout, stderr)
 
-            chown_cmd = f"sudo chown root {final_dest_svc_config_file}"
-            status, stdout, stderr = session.run_cmd(chown_cmd)
-            if status != 0:
-                errmsg = format_command_result(f"Error while attempting to change `{svcname}` service config file owner.",
-                                            chown_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
-                raise CommandError(errmsg, status, stdout, stderr)
+            staged_svc_config_file = posixpath.join(staging_dir, f"{svcname}.service")
 
-            chmod_cmd = f"sudo chmod 644 {final_dest_svc_config_file}"
-            status, stdout, stderr = session.run_cmd(chmod_cmd)
-            if status != 0:
-                errmsg = format_command_result(f"Error while attempting to change `{svcname}` service config permissions.",
-                                            chmod_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
-                raise CommandError(errmsg, status, stdout, stderr)
+            try:
+                session.file_push(source_svc_config_file, staged_svc_config_file)
+
+                enable_svc_cmd = f"sudo install -o root -g root -m 644 {shlex.quote(staged_svc_config_file)} {final_dest_svc_config_file}"
+                status, stdout, stderr = session.run_cmd(enable_svc_cmd)
+                if status != 0:
+                    errmsg = format_command_result(f"Error while attempting to install `{svcname}` service config file.",
+                                                enable_svc_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
+                    raise CommandError(errmsg, status, stdout, stderr)
+            finally:
+                rm_staging_cmd = f"rm -rf {shlex.quote(staging_dir)}"
+                session.run_cmd(rm_staging_cmd)
 
             daemon_reload_cmd = f"sudo systemctl daemon-reload"
             status, stdout, stderr = session.run_cmd(daemon_reload_cmd)

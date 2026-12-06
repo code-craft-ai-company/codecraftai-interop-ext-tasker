@@ -3,6 +3,8 @@ import logging
 import os
 import queue
 import tempfile
+import threading
+import time
 
 import ccai.testbase as testbase
 import ccai.interop.protocols.tasker.tasking as tasking_module
@@ -15,6 +17,7 @@ from ccai.interop.protocols.tasker.tasking import (
 from ccai.interop.protocols.tasker.examples.helloworldtasking import HelloWorldTasking
 from ccai.testbase.mocking import create_module_patch
 from ccai.testbase.results.model.progresscode import ProgressCode
+from ccai.testbase.results.model.resultcode import ResultCode
 
 
 class DummyTasking(Tasking):
@@ -283,4 +286,144 @@ def test_mark_failed_logs_the_traceback_as_text():
 
     _assert_logged_traceback_text(handler, "AssertionError", "failed check")
     testbase.assert_equal(task.task_status, ProgressCode.Failed)
+    return
+
+
+class LoopingTasking(Tasking):
+    """
+        A tasking that keeps asking to be performed again.
+    """
+
+    def perform(self) -> bool:
+        time.sleep(0.05)
+        return True
+
+
+class BrokenMetricsTasking(LoopingTasking):
+    """
+        A tasking whose set-up hook raises before the start gate is set.
+    """
+
+    def initialize_metrics(self):
+        raise OSError("log directory not writable")
+
+
+def _create_typed_tasking(tasking_type):
+    tmpdir = tempfile.mkdtemp()
+    logdir = os.path.join(tmpdir, "logs")
+    os.makedirs(logdir, exist_ok=True)
+
+    logger = logging.getLogger("tasking-lifecycle-test")
+    logger.addHandler(logging.NullHandler())
+
+    task = tasking_type(worker="w", wref="r", tasking_id="tid", parent_id="pid", output_dir=tmpdir, logdir=logdir,
+                        logfile=os.path.join(logdir, "task.log"), logger=logger, events_endpoint=None)
+    return task
+
+
+def _wait_for(predicate, timeout: float) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
+
+
+def test_shutdown_of_a_paused_tasking_completes():
+    """
+        MYT-356: shutdown() releases the pause gate, so a paused tasking finishes.
+    """
+    task = _create_typed_tasking(LoopingTasking)
+    pqueue = queue.Queue()
+
+    task.execute(pqueue, {})
+    # Pause once the tasking loop runs; a pause requested before the tasking starts is not what this tests.
+    _wait_for(lambda: task._current_progress is not None, 3)
+    task.pause()
+    paused = _wait_for(lambda: task._current_progress is not None
+                       and task._current_progress.status == ProgressCode.Paused, 3)
+
+    task.shutdown()
+    task._task_thread.join(3)
+
+    still_alive = task._task_thread.is_alive()
+    if still_alive:
+        # Unblock the stuck thread so it does not outlive the test.
+        task._pause_gate.set()
+
+    testbase.assert_equal(paused, True, "tasking never reported Paused")
+    testbase.assert_equal(still_alive, False, "paused tasking did not finish after shutdown()")
+    return
+
+
+def test_execute_returns_and_reports_an_error_when_setup_raises():
+    """
+        MYT-357: execute() returns when the tasking set-up raises before the start gate, and the error is
+        reported through an errored result.
+    """
+    task = _create_typed_tasking(BrokenMetricsTasking)
+    pqueue = queue.Queue()
+
+    caller = threading.Thread(target=task.execute, args=(pqueue, {}), daemon=True)
+    caller.start()
+    caller.join(3)
+
+    testbase.assert_equal(caller.is_alive(), False, "execute() is still blocked 3 s after set-up raised")
+
+    task._task_thread.join(3)
+    items = []
+    while not pqueue.empty():
+        items.append(pqueue.get_nowait())
+
+    testbase.assert_equal(items[-1].result_code, ResultCode.ERRORED)
+    testbase.assert_equal(items[-1].errors[0].extype, "OSError")
+    return
+
+
+def test_cancelled_tasking_is_errored_with_reason_cancelled():
+    """
+        MYT-358: a tasking stopped through shutdown() (cancel) is not reported as PASSED; it is recorded as
+        ERRORED with the reason 'cancelled'.
+    """
+    task = _create_typed_tasking(LoopingTasking)
+    pqueue = queue.Queue()
+
+    task.execute(pqueue, {})
+    time.sleep(0.2)
+    task.shutdown()
+    task._task_thread.join(3)
+
+    result = task.result
+    testbase.assert_equal(result.result_code, ResultCode.ERRORED)
+    testbase.assert_equal(result.errors[-1].extype, tasking_module.TASKING_CANCELLED_EXTYPE)
+    testbase.assert_equal(result.errors[-1].exargs, [tasking_module.TASKING_CANCELLED_REASON])
+    testbase.assert_equal(task.task_status, ProgressCode.Errored)
+    return
+
+
+def test_post_event_sends_the_session_event_token():
+    """
+        MYT-683: a tasking sends its session's event token with every event it posts.
+    """
+    task = _create_typed_tasking(LoopingTasking)
+    task._events_endpoint = ("127.0.0.1", 1)
+    task._events_host, task._events_port = task._events_endpoint
+    task._events_token = "session-token"
+
+    captured = {}
+
+    class Response:
+        status_code = 202
+
+    def fake_post(url, headers=None, json=None):
+        captured["headers"] = headers
+        return Response()
+
+    with create_module_patch(tasking_module.requests, "post") as mock_post:
+        mock_post.configure(side_effect=fake_post)
+        from ccai.interop.protocols.tasker.taskingevent import TaskingEvent
+        task.post_event(TaskingEvent("tid", "ready"))
+
+    testbase.assert_equal(captured["headers"][tasking_module.EVENT_TOKEN_HEADER], "session-token")
     return
