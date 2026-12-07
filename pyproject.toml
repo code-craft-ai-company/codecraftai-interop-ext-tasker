@@ -1,6 +1,6 @@
 [project]
 name = "codecraftai-interop-ext-tasker"
-version = "1.6.0"
+version = "1.7.0"
 description = "Code Craft AI - Tasker Interop Extensions"
 readme = "README.rst"
 license = "LicenseRef-CodeCraftAI-Source-Available"
@@ -16,7 +16,7 @@ requires-python = ">=3.10,<4.0"
 dependencies = [
     "codecraftai-foundations>=1.0.0,<2.0.0",
     "codecraftai-credentials>=1.0.0,<2.0.0",
-    "codecraftai-interop>=1.7.0,<2.0.0",
+    "codecraftai-interop>=1.7.0,<3.0.0",
     "codecraftai-landscaping>=1.4.0,<2.0.0",
     "codecraftai-testplus>=1.0.0,<2.0.0",
     "codecraftai-testbase>=1.6.0,<2.0.0",
