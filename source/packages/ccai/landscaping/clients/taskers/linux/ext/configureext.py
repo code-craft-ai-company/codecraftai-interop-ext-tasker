@@ -39,6 +39,9 @@ if TYPE_CHECKING:
 
 TEMPLATE_FILE_SUDO_CONFIG = "/etc/sudoers.d/77-automation-{username}"
 
+# usermod(8) exit status 6: "specified user or group doesn't exist" (the 'sudo' group is absent on RHEL-family hosts).
+USERMOD_STATUS_NO_SUCH_USER_OR_GROUP = 6
+
 DIR_TASKER_SERVICE = os.path.dirname(tasker_service.__file__)
 
 FILE_TASKER_SERVICE_BIN = os.path.join(DIR_TASKER_SERVICE, "linux", "taskerservice")
@@ -406,8 +409,12 @@ class ConfigureExt:
 
                 sudo_grp_cmd = create_sudo_command_for_stdin(f"usermod -aG sudo {shlex.quote(sudo_username)}")
                 status, stdout, stderr = session.run_cmd(sudo_grp_cmd, stdin=sudo_stdin)
+                if status == USERMOD_STATUS_NO_SUCH_USER_OR_GROUP:
+                    # RHEL, Fedora, SUSE and Arch have no 'sudo' group; their administrators group is 'wheel'.
+                    sudo_grp_cmd = create_sudo_command_for_stdin(f"usermod -aG wheel {shlex.quote(sudo_username)}")
+                    status, stdout, stderr = session.run_cmd(sudo_grp_cmd, stdin=sudo_stdin)
                 if status != 0:
-                    errmsg = format_command_result(f"Error while attempting to add `{sudo_username}` to the 'sudo' user group.",
+                    errmsg = format_command_result(f"Error while attempting to add `{sudo_username}` to the 'sudo' (or 'wheel') user group.",
                                                 sudo_grp_cmd, status, stdout, stderr, exp_status=[0], target=client.ipaddr)
                     raise CommandError(errmsg, status, stdout, stderr)
 
