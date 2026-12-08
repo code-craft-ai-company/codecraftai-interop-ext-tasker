@@ -175,6 +175,44 @@ def test_sudo_password_not_in_command_error():
     return
 
 
+def test_rhel_family_host_falls_back_to_the_wheel_group():
+    """
+        RHEL-family hosts have no 'sudo' group: usermod exits 6 ("specified user or group doesn't exist"), the
+        user is added to 'wheel' instead, and the sudoers drop-in is still written.
+    """
+    session = FakeSession([(0, "1\n", ""), (6, "", "usermod: group 'sudo' does not exist"), (0, "", ""), (0, "", "")])
+    client = FakeClient(session)
+    ext = ConfigureExt(client)
+
+    ext.enabled_no_password_sudo(sudo_username="auto", sudo_password=SECRET_PASSWORD)
+
+    testbase.assert_equal(len(session.commands), 4)
+    testbase.assert_true(session.commands[1].endswith("usermod -aG sudo auto"), session.commands[1])
+    testbase.assert_true(session.commands[2].endswith("usermod -aG wheel auto"), session.commands[2])
+    testbase.assert_true("visudo -f" in session.commands[3], session.commands[3])
+    for cmd in session.commands:
+        testbase.assert_equal(SECRET_PASSWORD in cmd, False, f"password on the command line: {cmd}")
+    return
+
+
+def test_missing_sudo_and_wheel_groups_raise_naming_the_wheel_command():
+    """
+        When neither group exists the CommandError reports the 'wheel' attempt and no sudoers file is written.
+    """
+    session = FakeSession([(0, "1\n", ""), (6, "", "no sudo group"), (6, "", "no wheel group")])
+    client = FakeClient(session)
+    ext = ConfigureExt(client)
+
+    err = _raises(lambda: ext.enabled_no_password_sudo(sudo_username="auto", sudo_password=SECRET_PASSWORD),
+                  CommandError)
+
+    testbase.assert_true(err is not None, "CommandError raised when no admin group exists")
+    testbase.assert_true("usermod -aG wheel auto" in str(err), f"the failing command is reported: {err}")
+    testbase.assert_equal(SECRET_PASSWORD in str(err), False)
+    testbase.assert_equal(len(session.commands), 3)
+    return
+
+
 def test_failed_sudoers_check_is_reported_without_the_password():
     """
         MYT-007: the status of the sudoers check is checked before its output is parsed, and the error has no

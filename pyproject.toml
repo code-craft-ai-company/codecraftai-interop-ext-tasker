@@ -1,6 +1,6 @@
 [project]
 name = "codecraftai-interop-ext-tasker"
-version = "1.7.0"
+version = "1.7.1"
 description = "Code Craft AI - Tasker Interop Extensions"
 readme = "README.rst"
 license = "LicenseRef-CodeCraftAI-Source-Available"
